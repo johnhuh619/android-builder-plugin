@@ -256,7 +256,7 @@ Create `assets/build-android-apps-small.svg`:
 Run:
 
 ```powershell
-python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps
+python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps\.worktrees\phase1-debugger-core
 ```
 
 Expected: validation fails only if skills are missing `SKILL.md`. That failure is acceptable at this point because Task 2 creates skills.
@@ -442,7 +442,7 @@ This skill is a Phase 2 expansion point. In Phase 1, use `android-debugger-agent
 Run:
 
 ```powershell
-python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps
+python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps\.worktrees\phase1-debugger-core
 ```
 
 Expected:
@@ -2226,7 +2226,7 @@ Run static verification:
 npm --prefix mcp-server install
 npm --prefix mcp-server test
 npm --prefix mcp-server run build
-python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps
+python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps\.worktrees\phase1-debugger-core
 ```
 
 Run a live Android smoke test only when Android SDK and a device or emulator are available:
@@ -2275,7 +2275,7 @@ Run:
 ```powershell
 npm --prefix mcp-server test
 npm --prefix mcp-server run build
-python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps
+python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps\.worktrees\phase1-debugger-core
 git status --short
 ```
 
