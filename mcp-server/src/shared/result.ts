@@ -38,7 +38,7 @@ export function tail(value: string, length = DEFAULT_TAIL_LENGTH): string {
 
 export function maskSecrets(value: string): string {
   return value
-    .replace(/(Authorization\s*:\s*Bearer\s+)[^"'\s]+/gi, '$1[REDACTED]')
+    .replace(/(Authorization\s*:?\s*Bearer\s+)[^"'\s]+/gi, '$1[REDACTED]')
     .replace(/(password\s*=\s*)[^"'\s&]+/gi, '$1[REDACTED]')
     .replace(/((?:--)?[\w-]*token\s*=\s*)[^"'\s&]+/gi, '$1[REDACTED]')
     .replace(/(token\s*:\s*)[^"'\s]+/gi, '$1[REDACTED]');

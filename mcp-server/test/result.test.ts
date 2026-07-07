@@ -36,6 +36,7 @@ describe('result helpers', () => {
   it('masks common secret values', () => {
     const input = [
       'Authorization: Bearer abc.def.ghi',
+      'Authorization Bearer no-colon-token',
       'password=supersecret',
       'token: hidden-value',
       'token=plain',
@@ -47,6 +48,7 @@ describe('result helpers', () => {
     expect(maskSecrets(input)).toBe(
       [
         'Authorization: Bearer [REDACTED]',
+        'Authorization Bearer [REDACTED]',
         'password=[REDACTED]',
         'token: [REDACTED]',
         'token=[REDACTED]',
