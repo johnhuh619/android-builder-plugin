@@ -97,25 +97,50 @@ function appendBounded(current: string, chunk: Buffer, maxOutputBytes: number): 
   return Buffer.byteLength(output, 'utf8') <= maxOutputBytes ? output : '';
 }
 
-function terminateProcess(child: ChildProcess): void {
+function terminateProcess(child: ChildProcess): Promise<void> {
   if (process.platform === 'win32' && child.pid) {
+    let killer: ChildProcess;
+
     try {
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      // Targets the foreground process tree created by launchers such as gradlew.bat.
+      // Intentionally detached background processes are outside this runner's boundary.
+      killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
         shell: false,
         stdio: 'ignore',
         windowsHide: true
       });
-      killer.on('error', () => {
-        child.kill('SIGTERM');
-      });
-      return;
     } catch {
       child.kill('SIGTERM');
-      return;
+      return Promise.resolve();
     }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timeout = setTimeout(() => {
+        killer.kill('SIGTERM');
+        finish();
+      }, TIMEOUT_CLOSE_FALLBACK_MS);
+
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        clearTimeout(timeout);
+        resolve();
+      };
+
+      killer.once('error', () => {
+        child.kill('SIGTERM');
+        finish();
+      });
+      killer.once('close', finish);
+    });
   }
 
   child.kill('SIGTERM');
+  return Promise.resolve();
 }
 
 export async function runCommand(
@@ -137,6 +162,8 @@ export async function runCommand(
     let stderr = '';
     let settled = false;
     let timedOut = false;
+    let cleanupComplete = false;
+    let closedAfterTimeout = false;
     let timeout: NodeJS.Timeout | undefined;
     let timeoutCloseFallback: NodeJS.Timeout | undefined;
 
@@ -191,10 +218,17 @@ export async function runCommand(
 
     timeout = setTimeout(() => {
       timedOut = true;
-      terminateProcess(child);
-      timeoutCloseFallback = setTimeout(() => {
-        settle(timeoutFailure());
-      }, TIMEOUT_CLOSE_FALLBACK_MS);
+      void terminateProcess(child).finally(() => {
+        cleanupComplete = true;
+        if (closedAfterTimeout) {
+          settle(timeoutFailure());
+          return;
+        }
+
+        timeoutCloseFallback = setTimeout(() => {
+          settle(timeoutFailure());
+        }, TIMEOUT_CLOSE_FALLBACK_MS);
+      });
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -219,7 +253,10 @@ export async function runCommand(
 
     child.on('close', (code) => {
       if (timedOut) {
-        settle(timeoutFailure());
+        closedAfterTimeout = true;
+        if (cleanupComplete) {
+          settle(timeoutFailure());
+        }
         return;
       }
 

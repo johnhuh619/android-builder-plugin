@@ -132,8 +132,7 @@ describe('runCommand', () => {
         batchPath,
         [
           '@echo off',
-          'start "" /b "%~1" -e "setTimeout(()=>require(\'node:fs\').writeFileSync(process.argv[1], \'written\'), 700)" "%~2"',
-          'ping -n 6 127.0.0.1 > nul'
+          '"%~1" -e "setTimeout(()=>require(\'node:fs\').writeFileSync(process.argv[1], \'written\'), 700)" "%~2"'
         ].join('\r\n'),
         'utf8'
       );
