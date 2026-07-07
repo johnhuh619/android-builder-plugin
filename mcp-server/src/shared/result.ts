@@ -38,9 +38,9 @@ export function tail(value: string, length = DEFAULT_TAIL_LENGTH): string {
 
 export function maskSecrets(value: string): string {
   return value
-    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
-    .replace(/(\bpassword\s*=\s*)[^\s&]+/gi, '$1[REDACTED]')
-    .replace(/(\btoken\s*:\s*)[^\s]+/gi, '$1[REDACTED]');
+    .replace(/(Authorization\s*:\s*Bearer\s+)[^"'\s]+/gi, '$1[REDACTED]')
+    .replace(/(password\s*=\s*)[^"'\s&]+/gi, '$1[REDACTED]')
+    .replace(/(token\s*:\s*)[^"'\s]+/gi, '$1[REDACTED]');
 }
 
 export function fail(
@@ -54,7 +54,7 @@ export function fail(
   return {
     ok: false,
     classification,
-    command,
+    command: maskSecrets(command),
     exitCode,
     stdoutTail: tail(maskSecrets(stdout)),
     stderrTail: tail(maskSecrets(stderr)),

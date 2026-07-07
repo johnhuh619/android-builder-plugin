@@ -15,6 +15,20 @@ describe('result helpers', () => {
     expect(result.exitCode).toBe(2);
   });
 
+  it('masks secrets in failed command strings', () => {
+    const result = fail(
+      'COMMAND_FAILED',
+      'curl -H "Authorization: Bearer secret-token" password=hunter2 token: abc123',
+      1,
+      '',
+      ''
+    );
+
+    expect(result.command).toBe(
+      'curl -H "Authorization: Bearer [REDACTED]" password=[REDACTED] token: [REDACTED]'
+    );
+  });
+
   it('returns the requested output tail', () => {
     expect(tail('abcdef', 3)).toBe('def');
   });

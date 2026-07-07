@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { runCommand } from '../src/shared/command.js';
+import { prepareCommandInvocation, runCommand } from '../src/shared/command.js';
 
 describe('runCommand', () => {
   it('captures stdout for successful commands', async () => {
@@ -8,6 +8,32 @@ describe('runCommand', () => {
     expect(result.ok).toBe(true);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe('hello');
+  });
+
+  it('masks secrets in successful command strings', async () => {
+    const result = await runCommand(process.execPath, [
+      '-e',
+      'process.exit(0)',
+      'Authorization: Bearer success-secret',
+      'password=success-secret',
+      'token: success-secret'
+    ]);
+
+    expect(result.command).toContain('Authorization: Bearer [REDACTED]');
+    expect(result.command).toContain('password=[REDACTED]');
+    expect(result.command).toContain('token: [REDACTED]');
+  });
+
+  it('routes Windows command launchers through cmd.exe without shell mode', () => {
+    const invocation = prepareCommandInvocation(
+      'C:\\project\\gradlew.bat',
+      ['assembleDebug', '-Ptoken: secret'],
+      'win32'
+    );
+
+    expect(invocation.file).toBe('cmd.exe');
+    expect(invocation.args).toEqual(['/d', '/s', '/c', '"C:\\project\\gradlew.bat" assembleDebug "-Ptoken: secret"']);
+    expect(invocation.command).toBe('C:\\project\\gradlew.bat assembleDebug "-Ptoken: [REDACTED]"');
   });
 
   it('classifies timed out commands as COMMAND_TIMEOUT', async () => {

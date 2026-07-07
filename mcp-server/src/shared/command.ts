@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { fail, type ErrorClassification, type Failure, ok } from './result.js';
+import { fail, maskSecrets, type ErrorClassification, type Failure, ok } from './result.js';
 
 export interface CommandOptions {
   cwd?: string;
@@ -21,11 +21,45 @@ export type CommandResult = CommandSuccess | Failure;
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 512_000;
+const TIMEOUT_CLOSE_FALLBACK_MS = 1_000;
+
+interface CommandInvocation {
+  file: string;
+  args: string[];
+  command: string;
+}
 
 function formatCommand(file: string, args: string[]): string {
   return [file, ...args]
     .map((part) => (/\s/.test(part) ? JSON.stringify(part) : part))
     .join(' ');
+}
+
+function quoteCmdPart(part: string): string {
+  const escaped = part.replace(/"/g, '\\"');
+  return `"${escaped}"`;
+}
+
+function isWindowsCommandLauncher(file: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' && /\.(?:cmd|bat)$/i.test(file);
+}
+
+export function prepareCommandInvocation(
+  file: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform
+): CommandInvocation {
+  const command = maskSecrets(formatCommand(file, args));
+
+  if (!isWindowsCommandLauncher(file, platform)) {
+    return { file, args, command };
+  }
+
+  return {
+    file: 'cmd.exe',
+    args: ['/d', '/s', '/c', [quoteCmdPart(file), ...args.map((arg) => formatCommand(arg, []))].join(' ')],
+    command
+  };
 }
 
 function appendBounded(current: string, chunk: Buffer, maxOutputBytes: number): string {
@@ -44,7 +78,8 @@ export async function runCommand(
   args: string[] = [],
   options: CommandOptions = {}
 ): Promise<CommandResult> {
-  const command = formatCommand(file, args);
+  const invocation = prepareCommandInvocation(file, args);
+  const command = invocation.command;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
@@ -52,13 +87,15 @@ export async function runCommand(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
+    let timeout: NodeJS.Timeout | undefined;
+    let timeoutCloseFallback: NodeJS.Timeout | undefined;
 
-    const child = spawn(file, args, {
-      cwd: options.cwd,
-      env: options.env ? { ...process.env, ...options.env } : process.env,
-      shell: false,
-      windowsHide: true
-    });
+    const timeoutFailure = (): Failure =>
+      fail('COMMAND_TIMEOUT', command, null, stdout, stderr, [
+        `Increase timeoutMs above ${timeoutMs} if the command is expected to take longer.`,
+        'Check whether the Android toolchain or device process is waiting for input.'
+      ]);
 
     const settle = (result: CommandResult): void => {
       if (settled) {
@@ -66,18 +103,48 @@ export async function runCommand(
       }
 
       settled = true;
-      clearTimeout(timeout);
+      if (timeout) {
+        clearTimeout(timeout);
+      }
+      if (timeoutCloseFallback) {
+        clearTimeout(timeoutCloseFallback);
+      }
       resolve(result);
     };
 
-    const timeout = setTimeout(() => {
-      child.kill();
-      settle(
-        fail('COMMAND_TIMEOUT', command, null, stdout, stderr, [
-          `Increase timeoutMs above ${timeoutMs} if the command is expected to take longer.`,
-          'Check whether the Android toolchain or device process is waiting for input.'
-        ])
-      );
+    const child = (() => {
+      try {
+        return spawn(invocation.file, invocation.args, {
+          cwd: options.cwd,
+          env: options.env ? { ...process.env, ...options.env } : process.env,
+          shell: false,
+          windowsHide: true
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        settle(
+          fail(
+            options.classificationOnFailure ?? 'COMMAND_FAILED',
+            command,
+            null,
+            stdout,
+            stderr ? `${stderr}\n${message}` : message
+          )
+        );
+        return undefined;
+      }
+    })();
+
+    if (!child) {
+      return;
+    }
+
+    timeout = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      timeoutCloseFallback = setTimeout(() => {
+        settle(timeoutFailure());
+      }, TIMEOUT_CLOSE_FALLBACK_MS);
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
@@ -101,6 +168,11 @@ export async function runCommand(
     });
 
     child.on('close', (code) => {
+      if (timedOut) {
+        settle(timeoutFailure());
+        return;
+      }
+
       if (code === 0) {
         settle(ok({ command, exitCode: 0, stdout, stderr }));
         return;
