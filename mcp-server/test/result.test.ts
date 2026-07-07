@@ -41,6 +41,8 @@ describe('result helpers', () => {
       'token: hidden-value',
       'token=plain',
       '--token=flagged',
+      '--token split-secret',
+      '--access-token access-split-secret',
       'api_token=api-secret',
       'accessToken=access-secret'
     ].join('\n');
@@ -53,6 +55,8 @@ describe('result helpers', () => {
         'token: [REDACTED]',
         'token=[REDACTED]',
         '--token=[REDACTED]',
+        '--token [REDACTED]',
+        '--access-token [REDACTED]',
         'api_token=[REDACTED]',
         'accessToken=[REDACTED]'
       ].join('\n')

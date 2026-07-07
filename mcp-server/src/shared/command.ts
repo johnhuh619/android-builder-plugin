@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { fail, maskSecrets, type ErrorClassification, type Failure, ok } from './result.js';
 
 export interface CommandOptions {
@@ -28,6 +28,7 @@ interface CommandInvocation {
   args: string[];
   command: string;
   windowsVerbatimArguments?: boolean;
+  validationError?: string;
 }
 
 function formatCommand(file: string, args: string[]): string {
@@ -45,6 +46,10 @@ function isWindowsCommandLauncher(file: string, platform: NodeJS.Platform): bool
   return platform === 'win32' && /\.(?:cmd|bat)$/i.test(file);
 }
 
+function hasLiteralDoubleQuote(value: string): boolean {
+  return value.includes('"');
+}
+
 export function prepareCommandInvocation(
   file: string,
   args: string[],
@@ -54,6 +59,15 @@ export function prepareCommandInvocation(
 
   if (!isWindowsCommandLauncher(file, platform)) {
     return { file, args, command };
+  }
+
+  if (args.some(hasLiteralDoubleQuote)) {
+    return {
+      file,
+      args,
+      command,
+      validationError: 'Windows batch arguments cannot contain literal double quotes.'
+    };
   }
 
   const commandLine = `"${[quoteCmdArgument(file), ...args.map(quoteCmdArgument)].join(' ')}"`;
@@ -67,14 +81,41 @@ export function prepareCommandInvocation(
 }
 
 function appendBounded(current: string, chunk: Buffer, maxOutputBytes: number): string {
-  const next = current + chunk.toString('utf8');
-  const bytes = Buffer.from(next, 'utf8');
-
-  if (bytes.byteLength <= maxOutputBytes) {
-    return next;
+  if (maxOutputBytes <= 0) {
+    return '';
   }
 
-  return bytes.subarray(bytes.byteLength - maxOutputBytes).toString('utf8');
+  const bytes = Buffer.concat([Buffer.from(current, 'utf8'), chunk]);
+  let bounded = bytes.byteLength <= maxOutputBytes ? bytes : bytes.subarray(bytes.byteLength - maxOutputBytes);
+  let output = bounded.toString('utf8');
+
+  while (Buffer.byteLength(output, 'utf8') > maxOutputBytes && bounded.byteLength > 0) {
+    bounded = bounded.subarray(1);
+    output = bounded.toString('utf8');
+  }
+
+  return Buffer.byteLength(output, 'utf8') <= maxOutputBytes ? output : '';
+}
+
+function terminateProcess(child: ChildProcess): void {
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+        shell: false,
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      killer.on('error', () => {
+        child.kill('SIGTERM');
+      });
+      return;
+    } catch {
+      child.kill('SIGTERM');
+      return;
+    }
+  }
+
+  child.kill('SIGTERM');
 }
 
 export async function runCommand(
@@ -86,6 +127,10 @@ export async function runCommand(
   const command = invocation.command;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+
+  if (invocation.validationError) {
+    return fail('COMMAND_FAILED', command, null, '', invocation.validationError);
+  }
 
   return await new Promise<CommandResult>((resolve) => {
     let stdout = '';
@@ -146,7 +191,7 @@ export async function runCommand(
 
     timeout = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      terminateProcess(child);
       timeoutCloseFallback = setTimeout(() => {
         settle(timeoutFailure());
       }, TIMEOUT_CLOSE_FALLBACK_MS);

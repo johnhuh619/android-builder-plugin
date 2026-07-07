@@ -1,6 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { prepareCommandInvocation, runCommand } from '../src/shared/command.js';
 
@@ -11,6 +13,15 @@ describe('runCommand', () => {
     expect(result.ok).toBe(true);
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe('hello');
+  });
+
+  it('keeps bounded stdout within maxOutputBytes for UTF-8 output', async () => {
+    const result = await runCommand(process.execPath, ['-e', 'process.stdout.write("é")'], {
+      maxOutputBytes: 1
+    });
+
+    expect(result.ok).toBe(true);
+    expect(Buffer.byteLength(result.stdout, 'utf8')).toBeLessThanOrEqual(1);
   });
 
   it('masks secrets in successful command strings', async () => {
@@ -85,6 +96,19 @@ describe('runCommand', () => {
     }
   });
 
+  it('rejects Windows batch arguments containing literal double quotes', async () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    const result = await runCommand('C:\\project\\quoted.bat', ['a"b']);
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('COMMAND_FAILED');
+    expect(result.exitCode).toBeNull();
+    expect(result.stderrTail).toContain('double quotes');
+  });
+
   it('classifies timed out commands as COMMAND_TIMEOUT', async () => {
     const result = await runCommand(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], {
       timeoutMs: 100
@@ -92,5 +116,39 @@ describe('runCommand', () => {
 
     expect(result.ok).toBe(false);
     expect(result.classification).toBe('COMMAND_TIMEOUT');
+  });
+
+  it('terminates Windows batch process trees on timeout', async () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'android command runner '));
+    const batchPath = join(tempDir, 'timeout tree.bat');
+    const markerPath = join(tempDir, 'marker.txt');
+
+    try {
+      await writeFile(
+        batchPath,
+        [
+          '@echo off',
+          'start "" /b "%~1" -e "setTimeout(()=>require(\'node:fs\').writeFileSync(process.argv[1], \'written\'), 700)" "%~2"',
+          'ping -n 6 127.0.0.1 > nul'
+        ].join('\r\n'),
+        'utf8'
+      );
+
+      const result = await runCommand(batchPath, [process.execPath, markerPath], {
+        timeoutMs: 100
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_TIMEOUT');
+
+      await delay(1200);
+      await expect(access(markerPath, constants.F_OK)).rejects.toThrow();
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
   });
 });
