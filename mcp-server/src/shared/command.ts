@@ -27,6 +27,7 @@ interface CommandInvocation {
   file: string;
   args: string[];
   command: string;
+  windowsVerbatimArguments?: boolean;
 }
 
 function formatCommand(file: string, args: string[]): string {
@@ -57,8 +58,9 @@ export function prepareCommandInvocation(
 
   return {
     file: 'cmd.exe',
-    args: ['/d', '/s', '/c', [quoteCmdPart(file), ...args.map((arg) => formatCommand(arg, []))].join(' ')],
-    command
+    args: ['/d', '/c', ['call', quoteCmdPart(file), ...args.map((arg) => formatCommand(arg, []))].join(' ')],
+    command,
+    windowsVerbatimArguments: true
   };
 }
 
@@ -118,7 +120,8 @@ export async function runCommand(
           cwd: options.cwd,
           env: options.env ? { ...process.env, ...options.env } : process.env,
           shell: false,
-          windowsHide: true
+          windowsHide: true,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
