@@ -40,7 +40,7 @@ export function maskSecrets(value: string): string {
   return value
     .replace(/(Authorization\s*:?\s*Bearer\s+)[^"'\s]+/gi, '$1[REDACTED]')
     .replace(/(password\s*=\s*)[^"'\s&]+/gi, '$1[REDACTED]')
-    .replace(/((?:--)?password\s+)[^"'\s&]+/gi, '$1[REDACTED]')
+    .replace(/((?:--)?password\s+)(?:"[^"]*"|'[^']*'|[^"'\s&]+)/gi, '$1[REDACTED]')
     .replace(/((?:--)?[\w-]*token\s*=\s*)[^"'\s&]+/gi, '$1[REDACTED]')
     .replace(/(--[\w-]*token\s+)(?:"[^"]*"|'[^']*'|[^"'\s&]+)/gi, '$1[REDACTED]')
     .replace(/(token\s*:\s*)[^"'\s]+/gi, '$1[REDACTED]');
