@@ -17,12 +17,21 @@ export async function main(): Promise<void> {
   await server.connect(transport);
 }
 
-export function isCliEntrypoint(metaUrl = import.meta.url, argv1 = process.argv[1]): boolean {
+function normalizeEntrypointPath(path: string, platform: NodeJS.Platform): string {
+  const resolvedPath = resolve(path);
+  return platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
+export function isCliEntrypoint(
+  metaUrl = import.meta.url,
+  argv1 = process.argv[1],
+  platform: NodeJS.Platform = process.platform
+): boolean {
   if (!argv1) {
     return false;
   }
 
-  return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
+  return normalizeEntrypointPath(fileURLToPath(metaUrl), platform) === normalizeEntrypointPath(argv1, platform);
 }
 
 if (isCliEntrypoint()) {
