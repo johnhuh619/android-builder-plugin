@@ -89,4 +89,100 @@ describe('Gradle project detection', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('finds flavored APKs for camel-case variant names', async () => {
+    const root = await createAndroidFixture();
+
+    try {
+      await mkdir(join(root, 'app', 'build', 'outputs', 'apk', 'free', 'debug'), { recursive: true });
+      await writeFile(
+        join(root, 'app', 'build', 'outputs', 'apk', 'free', 'debug', 'app-free-debug.apk'),
+        '',
+        'utf8'
+      );
+
+      const debugApks = await findApks(root, 'app', 'debug');
+      const freeDebugApks = await findApks(root, 'app', 'freeDebug');
+
+      expect(debugApks).toHaveLength(1);
+      expect(debugApks[0]?.endsWith(join('app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'))).toBe(true);
+      expect(freeDebugApks).toHaveLength(1);
+      expect(freeDebugApks[0]?.endsWith(join('app', 'build', 'outputs', 'apk', 'free', 'debug', 'app-free-debug.apk'))).toBe(
+        true
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('detects version-catalog Android application aliases without matching comments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
+
+    try {
+      await mkdir(join(root, 'app'), { recursive: true });
+      await mkdir(join(root, 'library'), { recursive: true });
+      await writeFile(join(root, 'settings.gradle.kts'), 'include(":app", ":library")\n', 'utf8');
+      await writeFile(
+        join(root, 'app', 'build.gradle.kts'),
+        [
+          'plugins {',
+          '  alias(libs.plugins.android.application)',
+          '}',
+          '',
+          'android {',
+          '  defaultConfig {',
+          '    applicationId = "com.example.alias"',
+          '  }',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+      await writeFile(
+        join(root, 'library', 'build.gradle.kts'),
+        [
+          'plugins {',
+          '  id("java-library")',
+          '}',
+          '',
+          '// id("com.android.application")'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const project = await detectProject(root);
+
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe('app');
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.alias']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses projectDir remappings for included modules', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
+
+    try {
+      await mkdir(join(root, 'modules', 'wear'), { recursive: true });
+      await writeFile(
+        join(root, 'settings.gradle.kts'),
+        ['include(":wear")', 'project(":wear").projectDir = file("modules/wear")'].join('\n'),
+        'utf8'
+      );
+      await writeFile(
+        join(root, 'modules', 'wear', 'build.gradle.kts'),
+        'plugins { id("com.android.application") }\nandroid { defaultConfig { applicationId = "com.example.wear" } }\n',
+        'utf8'
+      );
+
+      const project = await detectProject(root);
+
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe('wear');
+      expect(project.appModules[0]?.path.endsWith(join('modules', 'wear'))).toBe(true);
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.wear']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

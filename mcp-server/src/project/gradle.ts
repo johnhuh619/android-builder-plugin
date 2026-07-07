@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 export interface AndroidModule {
   name: string;
@@ -18,6 +18,11 @@ export interface DetectedProject {
 const SETTINGS_FILES = ['settings.gradle.kts', 'settings.gradle'] as const;
 const BUILD_FILES = ['build.gradle.kts', 'build.gradle'] as const;
 
+interface ModuleReference {
+  name: string;
+  path: string;
+}
+
 function firstExistingFile(dir: string, names: readonly string[]): string | null {
   for (const name of names) {
     const candidate = join(dir, name);
@@ -35,6 +40,87 @@ function moduleNameToPath(name: string): string {
 
 function normalizeModuleName(moduleName: string): string {
   return moduleName.trim().replace(/^:+/, '').replaceAll(':', '/');
+}
+
+function stripGradleComments(contents: string): string {
+  return contents.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+}
+
+function isAndroidApplicationBuild(buildContents: string): boolean {
+  const uncommented = stripGradleComments(buildContents);
+
+  return (
+    uncommented.includes('com.android.application') ||
+    /\balias\s*\(\s*libs\.plugins\.android\.application\s*\)/.test(uncommented)
+  );
+}
+
+function parseProjectDirMappings(contents: string): Map<string, string> {
+  const mappings = new Map<string, string>();
+  const mappingPattern =
+    /\bproject\s*\(\s*['"](:?[^'"]+)['"]\s*\)\s*\.\s*projectDir\s*=\s*file\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  let match: RegExpExecArray | null;
+
+  while ((match = mappingPattern.exec(contents)) !== null) {
+    mappings.set(normalizeModuleName(match[1] ?? ''), match[2] ?? '');
+  }
+
+  return mappings;
+}
+
+function settingsModuleReferences(root: string, settingsFile: string): ModuleReference[] {
+  const settingsContents = readFileSync(settingsFile, 'utf8');
+  const projectDirMappings = parseProjectDirMappings(settingsContents);
+
+  return parseSettingsModules(settingsContents).map((name) => ({
+    name,
+    path: resolve(root, projectDirMappings.get(name) ?? moduleNameToPath(name))
+  }));
+}
+
+function childModuleReferences(root: string): ModuleReference[] {
+  return readdirSync(root)
+    .filter((entry) => {
+      const entryPath = join(root, entry);
+      return statSync(entryPath).isDirectory();
+    })
+    .sort()
+    .map((entry) => ({
+      name: entry,
+      path: join(root, entry)
+    }));
+}
+
+function variantPathCandidates(variant: string): string[][] {
+  const candidates = [[variant]];
+  const segments = variant
+    .replace(/([a-z0-9])([A-Z])/g, '$1/$2')
+    .toLowerCase()
+    .split('/')
+    .filter(Boolean);
+
+  if (segments.length > 0 && segments.join('/') !== variant) {
+    candidates.push(segments);
+  }
+
+  return candidates;
+}
+
+function findApksRecursively(dir: string): string[] {
+  const apks: string[] = [];
+
+  for (const entry of readdirSync(dir)) {
+    const entryPath = join(dir, entry);
+    const entryStat = statSync(entryPath);
+
+    if (entryStat.isDirectory()) {
+      apks.push(...findApksRecursively(entryPath));
+    } else if (entry.toLowerCase().endsWith('.apk')) {
+      apks.push(entryPath);
+    }
+  }
+
+  return apks;
 }
 
 export function findGradleRoot(startCwd: string): string {
@@ -120,30 +206,23 @@ export function inferApplicationIds(buildContents: string): string[] {
 export function detectAndroidModules(root: string): AndroidModule[] {
   const gradleRoot = resolve(root);
   const settingsFile = findSettingsFile(gradleRoot);
-  const moduleNames = settingsFile
-    ? parseSettingsModules(readFileSync(settingsFile, 'utf8'))
-    : readdirSync(gradleRoot)
-        .filter((entry) => {
-          const entryPath = join(gradleRoot, entry);
-          return statSync(entryPath).isDirectory();
-        })
-        .sort();
+  const moduleReferences = settingsFile ? settingsModuleReferences(gradleRoot, settingsFile) : childModuleReferences(gradleRoot);
   const modules: AndroidModule[] = [];
 
-  for (const moduleName of moduleNames) {
-    const modulePath = join(gradleRoot, moduleNameToPath(moduleName));
+  for (const moduleReference of moduleReferences) {
+    const modulePath = moduleReference.path;
     const buildFile = firstExistingFile(modulePath, BUILD_FILES);
     if (!buildFile) {
       continue;
     }
 
     const buildContents = readFileSync(buildFile, 'utf8');
-    if (!buildContents.includes('com.android.application')) {
+    if (!isAndroidApplicationBuild(buildContents)) {
       continue;
     }
 
     modules.push({
-      name: moduleName,
+      name: moduleReference.name,
       path: modulePath,
       buildFile,
       applicationIds: inferApplicationIds(buildContents)
@@ -165,14 +244,24 @@ export function detectProject(cwd: string): DetectedProject {
 }
 
 export function findApks(root: string, moduleName: string, variant = 'debug'): string[] {
-  const apkDir = join(resolve(root), moduleNameToPath(normalizeModuleName(moduleName)), 'build', 'outputs', 'apk', variant);
+  const apkRoot = join(resolve(root), moduleNameToPath(normalizeModuleName(moduleName)), 'build', 'outputs', 'apk');
 
-  if (!existsSync(apkDir)) {
+  if (!existsSync(apkRoot)) {
     return [];
   }
 
-  return readdirSync(apkDir)
-    .filter((entry) => entry.toLowerCase().endsWith('.apk'))
-    .map((entry) => join(apkDir, entry))
+  const candidates = variantPathCandidates(variant);
+
+  return findApksRecursively(apkRoot)
+    .filter((apkPath) => {
+      const relativeDir = dirname(relative(apkRoot, apkPath));
+      const relativeParts = relativeDir === '' ? [] : relativeDir.split(sep);
+
+      return candidates.some(
+        (candidate) =>
+          candidate.length === relativeParts.length &&
+          candidate.every((candidatePart, index) => candidatePart.toLowerCase() === relativeParts[index]?.toLowerCase())
+      );
+    })
     .sort();
 }
