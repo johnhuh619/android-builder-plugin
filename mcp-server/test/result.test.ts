@@ -37,14 +37,22 @@ describe('result helpers', () => {
     const input = [
       'Authorization: Bearer abc.def.ghi',
       'password=supersecret',
-      'token: hidden-value'
+      'token: hidden-value',
+      'token=plain',
+      '--token=flagged',
+      'api_token=api-secret',
+      'accessToken=access-secret'
     ].join('\n');
 
     expect(maskSecrets(input)).toBe(
       [
         'Authorization: Bearer [REDACTED]',
         'password=[REDACTED]',
-        'token: [REDACTED]'
+        'token: [REDACTED]',
+        'token=[REDACTED]',
+        '--token=[REDACTED]',
+        'api_token=[REDACTED]',
+        'accessToken=[REDACTED]'
       ].join('\n')
     );
   });

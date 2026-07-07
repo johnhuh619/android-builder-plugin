@@ -35,7 +35,7 @@ describe('runCommand', () => {
     );
 
     expect(invocation.file).toBe('cmd.exe');
-    expect(invocation.args).toEqual(['/d', '/c', 'call "C:\\project\\gradlew.bat" assembleDebug "-Ptoken: secret"']);
+    expect(invocation.args).toEqual(['/d', '/s', '/c', '""C:\\project\\gradlew.bat" "assembleDebug" "-Ptoken: secret""']);
     expect(invocation.command).toBe('C:\\project\\gradlew.bat assembleDebug "-Ptoken: [REDACTED]"');
   });
 
@@ -51,12 +51,35 @@ describe('runCommand', () => {
     const batchPath = join(tempDir, 'hello world.bat');
 
     try {
-      await writeFile(batchPath, '@echo off\r\necho hello %1 %2\r\n', 'utf8');
+      await writeFile(batchPath, '@echo off\r\necho hello %~1 %~2\r\n', 'utf8');
 
       const result = await runCommand(batchPath, ['from', 'bat']);
 
       expect(result.ok).toBe(true);
       expect(result.stdout.trim()).toBe('hello from bat');
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes Windows batch metacharacter arguments literally', async () => {
+    if (process.platform !== 'win32') {
+      const invocation = prepareCommandInvocation('C:\\project\\hello world.bat', ['a&echoINJECTED'], 'win32');
+
+      expect(invocation.args[3]).toContain('"a^&echoINJECTED"');
+      return;
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'android command runner '));
+    const batchPath = join(tempDir, 'meta chars.bat');
+
+    try {
+      await writeFile(batchPath, '@echo off\r\necho arg=%~1\r\n', 'utf8');
+
+      const result = await runCommand(batchPath, ['a&echoINJECTED']);
+
+      expect(result.ok).toBe(true);
+      expect(result.stdout.trim()).toBe('arg=a&echoINJECTED');
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

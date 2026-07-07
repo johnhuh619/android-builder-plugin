@@ -36,8 +36,8 @@ function formatCommand(file: string, args: string[]): string {
     .join(' ');
 }
 
-function quoteCmdPart(part: string): string {
-  const escaped = part.replace(/"/g, '\\"');
+function quoteCmdArgument(part: string): string {
+  const escaped = part.replace(/([%^&|<>()"!\n\r])/g, '^$1');
   return `"${escaped}"`;
 }
 
@@ -56,9 +56,11 @@ export function prepareCommandInvocation(
     return { file, args, command };
   }
 
+  const commandLine = `"${[quoteCmdArgument(file), ...args.map(quoteCmdArgument)].join(' ')}"`;
+
   return {
     file: 'cmd.exe',
-    args: ['/d', '/c', ['call', quoteCmdPart(file), ...args.map((arg) => formatCommand(arg, []))].join(' ')],
+    args: ['/d', '/s', '/c', commandLine],
     command,
     windowsVerbatimArguments: true
   };
