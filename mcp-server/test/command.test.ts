@@ -30,12 +30,16 @@ describe('runCommand', () => {
       'process.exit(0)',
       'Authorization: Bearer success-secret',
       'password=success-secret',
-      'token: success-secret'
+      'token: success-secret',
+      '--api-token',
+      'secret value'
     ]);
 
     expect(result.command).toContain('Authorization: Bearer [REDACTED]');
     expect(result.command).toContain('password=[REDACTED]');
     expect(result.command).toContain('token: [REDACTED]');
+    expect(result.command).toContain('--api-token [REDACTED]');
+    expect(result.command).not.toContain('secret value');
   });
 
   it('routes Windows command launchers through cmd.exe without shell mode', () => {

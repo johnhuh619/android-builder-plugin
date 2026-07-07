@@ -37,6 +37,14 @@ function formatCommand(file: string, args: string[]): string {
     .join(' ');
 }
 
+function isSplitSecretFlag(value: string): boolean {
+  return /^--[\w-]*token$/i.test(value) || /^--password$/i.test(value);
+}
+
+function maskSecretArgs(args: string[]): string[] {
+  return args.map((arg, index) => (index > 0 && isSplitSecretFlag(args[index - 1]) ? '[REDACTED]' : arg));
+}
+
 function quoteCmdArgument(part: string): string {
   const escaped = part.replace(/([%^&|<>()"!\n\r])/g, '^$1');
   return `"${escaped}"`;
@@ -55,7 +63,7 @@ export function prepareCommandInvocation(
   args: string[],
   platform: NodeJS.Platform = process.platform
 ): CommandInvocation {
-  const command = maskSecrets(formatCommand(file, args));
+  const command = maskSecrets(formatCommand(file, maskSecretArgs(args)));
 
   if (!isWindowsCommandLauncher(file, platform)) {
     return { file, args, command };
