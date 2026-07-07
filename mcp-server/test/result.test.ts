@@ -1,0 +1,37 @@
+import { describe, expect, it } from 'vitest';
+import { fail, maskSecrets, ok, tail } from '../src/shared/result.js';
+
+describe('result helpers', () => {
+  it('wraps success payloads', () => {
+    expect(ok({ value: 1 })).toEqual({ ok: true, value: 1 });
+  });
+
+  it('wraps command failures with classification and command details', () => {
+    const result = fail('NO_DEVICES', 'adb devices', 2, 'out', 'err');
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('NO_DEVICES');
+    expect(result.command).toBe('adb devices');
+    expect(result.exitCode).toBe(2);
+  });
+
+  it('returns the requested output tail', () => {
+    expect(tail('abcdef', 3)).toBe('def');
+  });
+
+  it('masks common secret values', () => {
+    const input = [
+      'Authorization: Bearer abc.def.ghi',
+      'password=supersecret',
+      'token: hidden-value'
+    ].join('\n');
+
+    expect(maskSecrets(input)).toBe(
+      [
+        'Authorization: Bearer [REDACTED]',
+        'password=[REDACTED]',
+        'token: [REDACTED]'
+      ].join('\n')
+    );
+  });
+});

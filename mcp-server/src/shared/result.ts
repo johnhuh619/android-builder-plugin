@@ -1,0 +1,63 @@
+export type ErrorClassification =
+  | 'GRADLE_NOT_FOUND'
+  | 'ANDROID_SDK_NOT_FOUND'
+  | 'NO_DEVICES'
+  | 'MULTIPLE_DEVICES'
+  | 'DEVICE_OFFLINE'
+  | 'GRADLE_BUILD_FAILED'
+  | 'APK_NOT_FOUND'
+  | 'ADB_INSTALL_FAILED'
+  | 'APP_LAUNCH_FAILED'
+  | 'LOGCAT_CAPTURE_FAILED'
+  | 'UI_HIERARCHY_UNAVAILABLE'
+  | 'UI_ELEMENT_NOT_FOUND'
+  | 'COMMAND_TIMEOUT'
+  | 'COMMAND_FAILED';
+
+export type Success<T extends object> = { ok: true } & T;
+
+export interface Failure {
+  ok: false;
+  classification: ErrorClassification;
+  command: string;
+  exitCode: number | null;
+  stdoutTail: string;
+  stderrTail: string;
+  nextActions: string[];
+}
+
+const DEFAULT_TAIL_LENGTH = 4000;
+
+export function ok<T extends object>(value: T): Success<T> {
+  return { ok: true, ...value };
+}
+
+export function tail(value: string, length = DEFAULT_TAIL_LENGTH): string {
+  return value.slice(-length);
+}
+
+export function maskSecrets(value: string): string {
+  return value
+    .replace(/(Authorization\s*:\s*Bearer\s+)[^\s]+/gi, '$1[REDACTED]')
+    .replace(/(\bpassword\s*=\s*)[^\s&]+/gi, '$1[REDACTED]')
+    .replace(/(\btoken\s*:\s*)[^\s]+/gi, '$1[REDACTED]');
+}
+
+export function fail(
+  classification: ErrorClassification,
+  command: string,
+  exitCode: number | null,
+  stdout: string,
+  stderr: string,
+  nextActions: string[] = []
+): Failure {
+  return {
+    ok: false,
+    classification,
+    command,
+    exitCode,
+    stdoutTail: tail(maskSecrets(stdout)),
+    stderrTail: tail(maskSecrets(stderr)),
+    nextActions
+  };
+}
