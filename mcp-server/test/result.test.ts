@@ -43,6 +43,10 @@ describe('result helpers', () => {
       '--token=flagged',
       '--token split-secret',
       '--access-token access-split-secret',
+      '--api-token api-split-secret',
+      '--refresh-token refresh-split-secret',
+      '--id-token id-split-secret',
+      '--github-token github-split-secret',
       'api_token=api-secret',
       'accessToken=access-secret'
     ].join('\n');
@@ -57,6 +61,10 @@ describe('result helpers', () => {
         '--token=[REDACTED]',
         '--token [REDACTED]',
         '--access-token [REDACTED]',
+        '--api-token [REDACTED]',
+        '--refresh-token [REDACTED]',
+        '--id-token [REDACTED]',
+        '--github-token [REDACTED]',
         'api_token=[REDACTED]',
         'accessToken=[REDACTED]'
       ].join('\n')
