@@ -86,23 +86,23 @@ Create or modify these files:
 - Create: `assets/build-android-apps-small.svg`
 - Modify: `C:\Users\Jaewon\.agents\plugins\marketplace.json`
 
-- [ ] **Step 1: Use the plugin creator scaffold**
+- [ ] **Step 1: Confirm the active plugin root**
 
-Run from the plugin creator skill directory:
+Run:
 
 ```powershell
-python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\create_basic_plugin.py build-android-apps --path C:\Users\Jaewon\plugins --with-skills --with-assets --with-mcp --with-marketplace
+git rev-parse --show-toplevel
+git branch --show-current
 ```
 
-Expected: command exits with code `0` and prints:
+Expected while implementing this plan from the isolated worktree:
 
 ```text
-Created plugin scaffold: C:\Users\Jaewon\plugins\build-android-apps
-plugin manifest: C:\Users\Jaewon\plugins\build-android-apps\.codex-plugin\plugin.json
-marketplace manifest: C:\Users\Jaewon\.agents\plugins\marketplace.json
+C:/Users/Jaewon/plugins/build-android-apps/.worktrees/phase1-debugger-core
+phase1-debugger-core
 ```
 
-If the marketplace entry already exists, run the same command with `--force` only after confirming the entry points to `./plugins/build-android-apps`.
+Do not run `create_basic_plugin.py` inside the worktree. That helper creates `<parent>\build-android-apps`, but this worktree is already the plugin root. Create the files below directly in this repository. Update the personal marketplace outside this repo only after plugin validation succeeds.
 
 - [ ] **Step 2: Replace repo hygiene files**
 
@@ -121,6 +121,7 @@ node_modules/
 dist/
 coverage/
 .turbo/
+.serena/
 .DS_Store
 npm-debug.log*
 yarn-debug.log*
@@ -610,6 +611,69 @@ Expected: both commands pass.
 git add mcp-server/package.json mcp-server/package-lock.json mcp-server/tsconfig.json mcp-server/vitest.config.ts mcp-server/src/index.ts mcp-server/test/smoke.test.ts
 git commit -m "feat: add android mcp server harness"
 ```
+
+---
+
+### Task 3.5: Personal Marketplace Registration
+
+**Files:**
+- Modify: `C:\Users\Jaewon\.agents\plugins\marketplace.json`
+
+- [ ] **Step 1: Inspect current marketplace**
+
+Run:
+
+```powershell
+if (Test-Path C:\Users\Jaewon\.agents\plugins\marketplace.json) { Get-Content -Raw C:\Users\Jaewon\.agents\plugins\marketplace.json } else { 'missing' }
+```
+
+Expected: either existing JSON or `missing`.
+
+- [ ] **Step 2: Update marketplace using a targeted script**
+
+Run this PowerShell command from any directory:
+
+```powershell
+$path = 'C:\Users\Jaewon\.agents\plugins\marketplace.json'
+$dir = Split-Path -Parent $path
+New-Item -ItemType Directory -Force $dir | Out-Null
+if (Test-Path $path) {
+  $json = Get-Content -Raw $path | ConvertFrom-Json
+} else {
+  $json = [pscustomobject]@{
+    name = 'personal'
+    interface = [pscustomobject]@{ displayName = 'Personal' }
+    plugins = @()
+  }
+}
+$entry = [pscustomobject]@{
+  name = 'build-android-apps'
+  source = [pscustomobject]@{
+    source = 'local'
+    path = './plugins/build-android-apps'
+  }
+  policy = [pscustomobject]@{
+    installation = 'AVAILABLE'
+    authentication = 'ON_INSTALL'
+  }
+  category = 'Developer Tools'
+}
+$plugins = @($json.plugins | Where-Object { $_.name -ne 'build-android-apps' })
+$json.plugins = @($plugins + $entry)
+$json | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 $path
+```
+
+Expected: `marketplace.json` contains one `build-android-apps` entry with `source.path` set to `./plugins/build-android-apps`.
+
+- [ ] **Step 3: Record marketplace status**
+
+Run:
+
+```powershell
+Select-String -Path C:\Users\Jaewon\.agents\plugins\marketplace.json -Pattern 'build-android-apps','./plugins/build-android-apps'
+```
+
+Expected: both strings are found. Do not commit this file from the plugin worktree because it lives outside the repo.
 
 ---
 
@@ -2257,9 +2321,10 @@ Live Android verification requires Android SDK platform-tools and a connected de
 
 ## Spec Coverage Self-Review
 
-- Plugin metadata and marketplace path: Task 1.
+- Plugin metadata: Task 1.
 - Phase 1 skills: Task 2.
 - Node/TypeScript MCP server: Task 3.
+- Personal marketplace path: Task 3.5.
 - Structured errors, timeout, output truncation, secret masking: Task 4.
 - Gradle root, module, applicationId, APK detection: Task 5.
 - ADB devices and logcat crash summary: Task 6.
