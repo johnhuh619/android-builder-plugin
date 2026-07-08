@@ -11,12 +11,17 @@ export interface LogSummary {
 }
 
 function isErrorLine(line: string): boolean {
-  return /\sE\s+\S+:/.test(line) || /\b(?:ERROR|FATAL EXCEPTION)\b/.test(line);
+  return /\sE\s+\S+:/.test(line) || /^E\/\S+\(\s*\d+\):/.test(line) || /\b(?:ERROR|FATAL EXCEPTION)\b/.test(line);
 }
 
 function androidRuntimeMessage(line: string): string | undefined {
-  const match = line.match(/\bAndroidRuntime:\s?(.*)$/);
-  return match?.[1];
+  const threadtimeMatch = line.match(/\bAndroidRuntime:\s?(.*)$/);
+  if (threadtimeMatch) {
+    return threadtimeMatch[1];
+  }
+
+  const briefMatch = line.match(/^E\/AndroidRuntime\(\s*\d+\):\s?(.*)$/);
+  return briefMatch?.[1];
 }
 
 function extractException(message: string): string | undefined {

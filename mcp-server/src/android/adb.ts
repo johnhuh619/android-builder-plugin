@@ -18,21 +18,45 @@ export function resolveAdbExecutable(
   return sdkRoot ? join(sdkRoot, 'platform-tools', executable) : executable;
 }
 
+export function getAdbCommandEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return env ? { ...process.env, ...env } : process.env;
+}
+
+function parseDeviceDetails(detailsText: string, options: { preserveAsReason?: boolean } = {}): Record<string, string> {
+  if (options.preserveAsReason) {
+    return detailsText ? { reason: detailsText } : {};
+  }
+
+  const keyValueDetails = Object.fromEntries(
+    detailsText
+      .split(/\s+/)
+      .map((part) => {
+        const separator = part.indexOf(':');
+        return separator === -1 ? undefined : [part.slice(0, separator), part.slice(separator + 1)];
+      })
+      .filter((entry): entry is [string, string] => Boolean(entry))
+  );
+
+  if (Object.keys(keyValueDetails).length > 0) {
+    return keyValueDetails;
+  }
+
+  return detailsText ? { reason: detailsText } : {};
+}
+
 export function parseAdbDevices(output: string): AdbDevice[] {
   return output
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && line !== 'List of devices attached')
     .map((line) => {
-      const [id = '', state = '', ...detailParts] = line.split(/\s+/);
-      const details = Object.fromEntries(
-        detailParts
-          .map((part) => {
-            const separator = part.indexOf(':');
-            return separator === -1 ? undefined : [part.slice(0, separator), part.slice(separator + 1)];
-          })
-          .filter((entry): entry is [string, string] => Boolean(entry))
-      );
+      const [, id = '', remainder = ''] = line.match(/^(\S+)\s*(.*)$/) ?? [];
+      const noPermissionsMatch = remainder.match(/^(no permissions)(?:\s+(.*))?$/);
+      const [, singleWordState = '', detailsText = ''] = remainder.match(/^(\S+)(?:\s+(.*))?$/) ?? [];
+      const state = noPermissionsMatch?.[1] ?? singleWordState;
+      const details = parseDeviceDetails(noPermissionsMatch?.[2] ?? detailsText, {
+        preserveAsReason: Boolean(noPermissionsMatch)
+      });
 
       return {
         id,
@@ -44,8 +68,11 @@ export function parseAdbDevices(output: string): AdbDevice[] {
 }
 
 export async function adb(args: string[], options: CommandOptions = {}): Promise<CommandResult> {
-  return await runCommand(resolveAdbExecutable(options.env), args, {
+  const env = getAdbCommandEnv(options.env);
+
+  return await runCommand(resolveAdbExecutable(env), args, {
     ...options,
+    env,
     timeoutMs: options.timeoutMs ?? 30_000,
     classificationOnFailure: options.classificationOnFailure ?? 'COMMAND_FAILED'
   });

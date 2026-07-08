@@ -30,4 +30,30 @@ describe('logcat helpers', () => {
       ]
     });
   });
+
+  it('summarizes brief AndroidRuntime crash blocks', () => {
+    const output = [
+      'E/AndroidRuntime( 123): FATAL EXCEPTION: main',
+      'E/AndroidRuntime( 123): Process: com.example.demo, PID: 42',
+      'E/AndroidRuntime( 123): java.lang.IllegalStateException: boom',
+      'E/AndroidRuntime( 123): \tat com.example.demo.Main.onCreate(Main.kt:10)'
+    ].join('\n');
+
+    expect(summarizeCrashLogs(output)).toEqual({
+      errorLineCount: 4,
+      crashes: [
+        {
+          process: 'com.example.demo',
+          exception: 'java.lang.IllegalStateException: boom',
+          topFrame: 'at com.example.demo.Main.onCreate(Main.kt:10)',
+          lines: [
+            'E/AndroidRuntime( 123): FATAL EXCEPTION: main',
+            'E/AndroidRuntime( 123): Process: com.example.demo, PID: 42',
+            'E/AndroidRuntime( 123): java.lang.IllegalStateException: boom',
+            'E/AndroidRuntime( 123): \tat com.example.demo.Main.onCreate(Main.kt:10)'
+          ]
+        }
+      ]
+    });
+  });
 });
