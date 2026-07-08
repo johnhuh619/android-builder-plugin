@@ -38,6 +38,7 @@ Use the host handoff guide when moving this plugin work to another machine,
 including a MacBook:
 
 - [Host handoff guide](docs/handoff/2026-07-09-host-handoff.md)
+- [Phase 2 implementation plan](docs/superpowers/plans/2026-07-09-build-android-apps-phase2.md)
 
 ## Phase 1 Verification
 
