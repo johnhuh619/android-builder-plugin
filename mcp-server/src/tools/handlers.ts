@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { adb, listDevices, parseAdbDevices } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
@@ -49,6 +49,71 @@ export function gradleTaskForModule(module: string | undefined, task: string): s
     .join(':');
 
   return projectPath ? `:${projectPath}:${task}` : task;
+}
+
+function artifactWriteFailure(command: string, outputPath: string, message: string) {
+  return fail('COMMAND_FAILED', command, null, '', message, [
+    `Choose a new artifact outputPath under a writable directory: ${outputPath}`,
+    'This tool refuses to overwrite existing artifact files.'
+  ]);
+}
+
+function prepareArtifactOutputPath(command: string, outputPath: string) {
+  if (outputPath.trim().length === 0) {
+    return artifactWriteFailure(command, outputPath, 'Artifact outputPath must not be empty.');
+  }
+
+  if (existsSync(outputPath)) {
+    return artifactWriteFailure(command, outputPath, `Refusing to overwrite existing artifact: ${outputPath}`);
+  }
+
+  try {
+    mkdirSync(dirname(outputPath), { recursive: true });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return artifactWriteFailure(command, outputPath, message);
+  }
+
+  if (existsSync(outputPath)) {
+    return artifactWriteFailure(command, outputPath, `Refusing to overwrite existing artifact: ${outputPath}`);
+  }
+
+  return ok({ path: outputPath });
+}
+
+function tempArtifactPath(outputPath: string): string {
+  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${outputPath}.tmp-${suffix}`;
+}
+
+function removeTempArtifact(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Best effort cleanup only; the caller still reports the primary failure.
+  }
+}
+
+function copyTempArtifact(command: string, tempPath: string, outputPath: string) {
+  try {
+    copyFileSync(tempPath, outputPath, constants.COPYFILE_EXCL);
+    return ok({ path: outputPath });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return artifactWriteFailure(command, outputPath, message);
+  } finally {
+    removeTempArtifact(tempPath);
+  }
+}
+
+function writeTextArtifact(command: string, outputPath: string, content: string) {
+  try {
+    writeFileSync(outputPath, content, { encoding: 'utf8', flag: 'wx' });
+    return ok({ path: outputPath });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return artifactWriteFailure(command, outputPath, message);
+  }
 }
 
 export async function handleDetectProject(input: ProjectInput): Promise<JsonTextContent> {
@@ -198,7 +263,10 @@ export async function handleCaptureLogcat(input: {
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
-  mkdirSync(dirname(input.outputPath), { recursive: true });
+  const output = prepareArtifactOutputPath('screenshot', input.outputPath);
+  if (!output.ok) {
+    return jsonText(output);
+  }
 
   const remotePath = '/sdcard/androidbuildmcp-screenshot.png';
   const capture = await adb(['-s', input.deviceId, 'shell', 'screencap', '-p', remotePath], { timeoutMs: 30_000 });
@@ -206,16 +274,21 @@ export async function handleScreenshot(input: { deviceId: string; outputPath: st
     return jsonText(capture);
   }
 
-  const pull = await adb(['-s', input.deviceId, 'pull', remotePath, input.outputPath], { timeoutMs: 30_000 });
+  const tempPath = tempArtifactPath(input.outputPath);
+  const pull = await adb(['-s', input.deviceId, 'pull', remotePath, tempPath], { timeoutMs: 30_000 });
   if (!pull.ok) {
+    removeTempArtifact(tempPath);
     return jsonText(pull);
   }
 
-  return jsonText(ok({ path: input.outputPath }));
+  return jsonText(copyTempArtifact('screenshot', tempPath, input.outputPath));
 }
 
 export async function handleDumpUiHierarchy(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
-  mkdirSync(dirname(input.outputPath), { recursive: true });
+  const output = prepareArtifactOutputPath('dump ui hierarchy', input.outputPath);
+  if (!output.ok) {
+    return jsonText(output);
+  }
 
   const remotePath = '/sdcard/window_dump.xml';
   const dump = await adb(['-s', input.deviceId, 'shell', 'uiautomator', 'dump', remotePath], {
@@ -234,9 +307,25 @@ export async function handleDumpUiHierarchy(input: { deviceId: string; outputPat
     return jsonText(cat);
   }
 
-  writeFileSync(input.outputPath, cat.stdout, 'utf8');
+  let nodes: number;
+  try {
+    nodes = parseUiHierarchy(cat.stdout).length;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return jsonText(
+      fail('UI_HIERARCHY_UNAVAILABLE', 'dump ui hierarchy', null, '', message, [
+        'Capture a fresh UI hierarchy.',
+        'Verify uiautomator dump returned valid UIAutomator XML.'
+      ])
+    );
+  }
 
-  return jsonText(ok({ path: input.outputPath, nodes: parseUiHierarchy(cat.stdout).length }));
+  const write = writeTextArtifact('dump ui hierarchy', input.outputPath, cat.stdout);
+  if (!write.ok) {
+    return jsonText(write);
+  }
+
+  return jsonText(ok({ path: input.outputPath, nodes }));
 }
 
 function loadUiHierarchy(input: UiElementInput, command: string) {

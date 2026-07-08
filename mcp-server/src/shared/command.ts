@@ -200,6 +200,7 @@ export async function runCommand(
       try {
         return spawn(invocation.file, invocation.args, {
           cwd: options.cwd,
+          detached: process.platform === 'win32',
           env: options.env ? { ...process.env, ...options.env } : process.env,
           shell: false,
           windowsHide: true,

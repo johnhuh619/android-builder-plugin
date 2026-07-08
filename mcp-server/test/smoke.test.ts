@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
-import { gradleTaskForModule, handleFindUiElement, handleTapElement, jsonText } from '../src/tools/handlers.js';
+import {
+  gradleTaskForModule,
+  handleDumpUiHierarchy,
+  handleFindUiElement,
+  handleScreenshot,
+  handleTapElement,
+  jsonText
+} from '../src/tools/handlers.js';
 
 function parseJsonText(result: ReturnType<typeof jsonText>) {
   return JSON.parse(result.content[0].text) as Record<string, unknown>;
@@ -98,5 +105,47 @@ describe('MCP server bootstrap', () => {
 
     expect(result.ok).toBe(false);
     expect(result.classification).toBe('UI_HIERARCHY_UNAVAILABLE');
+  });
+
+  it('refuses to overwrite screenshot artifact output files before running adb', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'screen.png');
+    writeFileSync(outputPath, 'existing', 'utf8');
+
+    try {
+      const result = parseJsonText(
+        await handleScreenshot({
+          deviceId: 'emulator-5554',
+          outputPath
+        })
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to overwrite UI hierarchy artifact output files before running adb', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'hierarchy.xml');
+    writeFileSync(outputPath, '<existing />', 'utf8');
+
+    try {
+      const result = parseJsonText(
+        await handleDumpUiHierarchy({
+          deviceId: 'emulator-5554',
+          outputPath
+        })
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
