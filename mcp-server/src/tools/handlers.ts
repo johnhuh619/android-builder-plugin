@@ -1,5 +1,6 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   constants,
   copyFileSync,
@@ -21,7 +22,28 @@ import { fail, ok, type Failure } from '../shared/result.js';
 
 type JsonTextContent = { content: [{ type: 'text'; text: string }] };
 
-const logcatSessions = new Map<string, ChildProcessWithoutNullStreams>();
+const LOGCAT_START_STABLE_MS = 1_000;
+const LOGCAT_STOP_TIMEOUT_MS = 2_000;
+
+type SpawnLogcatProcess = (
+  file: string,
+  args: string[],
+  options: SpawnOptionsWithoutStdio
+) => ChildProcessWithoutNullStreams;
+
+interface LogcatCloseResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  error?: string;
+}
+
+interface LogcatSession {
+  child: ChildProcessWithoutNullStreams;
+  stream: WriteStream;
+  closed: Promise<LogcatCloseResult>;
+}
+
+const logcatSessions = new Map<string, LogcatSession>();
 
 interface ProjectInput {
   cwd: string;
@@ -144,37 +166,90 @@ async function createExclusiveOutputStream(command: string, outputPath: string):
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     stream.destroy();
-    removeTempArtifact(outputPath);
     return artifactWriteFailure(command, outputPath, message);
   }
 }
 
-function waitForChildSpawn(child: ChildProcessWithoutNullStreams): Promise<Error | null> {
-  return new Promise((resolve) => {
-    let settled = false;
+function createLogcatSession(
+  sessionId: string,
+  child: ChildProcessWithoutNullStreams,
+  stream: WriteStream
+): LogcatSession {
+  let settled = false;
+  let errorMessage: string | undefined;
 
-    const finish = (error: Error | null): void => {
+  const closed = new Promise<LogcatCloseResult>((resolve) => {
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
       if (settled) {
         return;
       }
 
       settled = true;
-      child.off('spawn', onSpawn);
       child.off('error', onError);
-      resolve(error);
+      child.off('close', onClose);
+      logcatSessions.delete(sessionId);
+
+      if (stream.destroyed) {
+        resolve({ exitCode, signal, error: errorMessage });
+        return;
+      }
+
+      stream.end(() => resolve({ exitCode, signal, error: errorMessage }));
     };
 
-    const onSpawn = (): void => finish(null);
-    const onError = (error: Error): void => finish(error);
+    const onError = (error: Error): void => {
+      errorMessage = error.message;
+      finish(null, null);
+    };
+
+    const onClose = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      finish(exitCode, signal);
+    };
+
+    child.once('error', onError);
+    child.once('close', onClose);
+  });
+
+  return { child, stream, closed };
+}
+
+async function waitForLogcatStart(
+  child: ChildProcessWithoutNullStreams,
+  closed: Promise<LogcatCloseResult>
+): Promise<Failure | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stableTimer: NodeJS.Timeout | undefined;
+
+    const finish = (failure: Failure | null): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      if (stableTimer) {
+        clearTimeout(stableTimer);
+      }
+      child.off('spawn', onSpawn);
+      resolve(failure);
+    };
+
+    const onSpawn = (): void => {
+      stableTimer = setTimeout(() => finish(null), LOGCAT_START_STABLE_MS);
+    };
 
     child.once('spawn', onSpawn);
-    child.once('error', onError);
+    void closed.then((result) => {
+      const detail = result.error
+        ? result.error
+        : `adb logcat exited before the session became stable with exitCode=${result.exitCode ?? 'null'} signal=${result.signal ?? 'null'}`;
+      finish(fail('COMMAND_FAILED', 'start logcat', result.exitCode, '', detail));
+    });
   });
 }
 
-function closeLogcatSession(sessionId: string, stream: WriteStream): void {
-  stream.end();
-  logcatSessions.delete(sessionId);
+async function waitForLogcatClose(session: LogcatSession): Promise<LogcatCloseResult | null> {
+  return await Promise.race([session.closed, delay(LOGCAT_STOP_TIMEOUT_MS).then(() => null)]);
 }
 
 function detectProjectForHandler(cwd: string, command: string): DetectedProject | Failure {
@@ -396,11 +471,16 @@ export async function handleCaptureLogcat(input: {
   return jsonText(ok({ logcat, summary: summarizeCrashLogs(logcat) }));
 }
 
-export async function handleStartLogcat(input: {
+interface LogcatStartInput {
   sessionId: string;
   deviceId: string;
   outputPath: string;
-}): Promise<JsonTextContent> {
+}
+
+export async function startLogcatSession(
+  input: LogcatStartInput,
+  spawnProcess: SpawnLogcatProcess = spawn
+): Promise<JsonTextContent> {
   if (logcatSessions.has(input.sessionId)) {
     return jsonText(
       fail('COMMAND_FAILED', 'start logcat', null, '', `Session ${input.sessionId} already exists`, [
@@ -416,7 +496,7 @@ export async function handleStartLogcat(input: {
 
   let child: ChildProcessWithoutNullStreams;
   try {
-    child = spawn(resolveAdbExecutable(), buildLogcatStreamArgs(input.deviceId), {
+    child = spawnProcess(resolveAdbExecutable(), buildLogcatStreamArgs(input.deviceId), {
       shell: false,
       windowsHide: true
     });
@@ -427,42 +507,59 @@ export async function handleStartLogcat(input: {
     return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', message));
   }
 
-  child.stdout.pipe(stream);
-  child.stderr.pipe(stream);
-  const spawnError = await waitForChildSpawn(child);
-  if (spawnError) {
-    stream.destroy();
+  const session = createLogcatSession(input.sessionId, child, stream);
+  logcatSessions.set(input.sessionId, session);
+  child.stdout.pipe(stream, { end: false });
+  child.stderr.pipe(stream, { end: false });
+
+  const startFailure = await waitForLogcatStart(child, session.closed);
+  if (startFailure) {
+    await session.closed;
     removeTempArtifact(input.outputPath);
-    return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', spawnError.message));
+    return jsonText(startFailure);
   }
-
-  logcatSessions.set(input.sessionId, child);
-
-  let closed = false;
-  const cleanup = (): void => {
-    if (closed) {
-      return;
-    }
-
-    closed = true;
-    closeLogcatSession(input.sessionId, stream);
-  };
-
-  child.once('error', cleanup);
-  child.once('close', cleanup);
 
   return jsonText(ok({ sessionId: input.sessionId, pid: child.pid ?? null, outputPath: input.outputPath }));
 }
 
+export async function handleStartLogcat(input: LogcatStartInput): Promise<JsonTextContent> {
+  return await startLogcatSession(input);
+}
+
 export async function handleStopLogcat(input: { sessionId: string }): Promise<JsonTextContent> {
-  const child = logcatSessions.get(input.sessionId);
-  if (!child) {
+  const session = logcatSessions.get(input.sessionId);
+  if (!session) {
     return jsonText(fail('COMMAND_FAILED', 'stop logcat', null, '', `Session ${input.sessionId} does not exist`));
   }
 
-  child.kill('SIGTERM');
-  logcatSessions.delete(input.sessionId);
-  return jsonText(ok({ sessionId: input.sessionId, stopped: true }));
+  const killIssued = session.child.kill('SIGTERM');
+  if (!killIssued && session.child.exitCode === null && session.child.signalCode === null) {
+    return jsonText(
+      fail('COMMAND_FAILED', 'stop logcat', null, '', `Unable to signal session ${input.sessionId}`, [
+        'Retry stop_logcat with the same session id.',
+        'If the process is still running, stop the adb logcat process manually.'
+      ])
+    );
+  }
+
+  const closeResult = await waitForLogcatClose(session);
+  if (!closeResult) {
+    return jsonText(
+      fail('COMMAND_TIMEOUT', 'stop logcat', null, '', `Session ${input.sessionId} did not stop within ${LOGCAT_STOP_TIMEOUT_MS}ms`, [
+        'Retry stop_logcat with the same session id.',
+        'Inspect the adb process if the session remains active.'
+      ])
+    );
+  }
+
+  return jsonText(
+    ok({
+      sessionId: input.sessionId,
+      stopped: true,
+      exitCode: closeResult.exitCode,
+      signal: closeResult.signal
+    })
+  );
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {

@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,7 +19,8 @@ import {
   handleStartLogcat,
   handleStopLogcat,
   handleTapElement,
-  jsonText
+  jsonText,
+  startLogcatSession
 } from '../src/tools/handlers.js';
 
 function parseJsonText(result: ReturnType<typeof jsonText>) {
@@ -184,6 +186,7 @@ describe('MCP server bootstrap', () => {
       expect(result.ok).toBe(false);
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+      expect(readFileSync(outputPath, 'utf8')).toBe('existing');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -205,6 +208,7 @@ describe('MCP server bootstrap', () => {
       expect(result.ok).toBe(false);
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+      expect(readFileSync(outputPath, 'utf8')).toBe('<existing />');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -227,6 +231,7 @@ describe('MCP server bootstrap', () => {
       expect(result.ok).toBe(false);
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+      expect(readFileSync(outputPath, 'utf8')).toBe('existing');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -237,6 +242,68 @@ describe('MCP server bootstrap', () => {
 
     expect(result.ok).toBe(false);
     expect(result.classification).toBe('COMMAND_FAILED');
+  });
+
+  it('starts and stops a logcat session after the process and output stream close', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'logcat.txt');
+    const sessionId = `session-lifecycle-${process.pid}-${Date.now()}`;
+
+    try {
+      const start = parseJsonText(
+        await startLogcatSession(
+          {
+            sessionId,
+            deviceId: 'emulator-5554',
+            outputPath
+          },
+          () =>
+            spawn(
+              process.execPath,
+              ['-e', 'process.stdout.write("ready\\n"); setInterval(() => process.stdout.write("tick\\n"), 50);'],
+              { windowsHide: true }
+            )
+        )
+      );
+
+      expect(start.ok).toBe(true);
+
+      const stop = parseJsonText(await handleStopLogcat({ sessionId }));
+
+      expect(stop.ok).toBe(true);
+      expect(stop.stopped).toBe(true);
+      expect(readFileSync(outputPath, 'utf8')).toContain('ready');
+    } finally {
+      await handleStopLogcat({ sessionId });
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns JSON failure and removes output when logcat exits before becoming stable', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'logcat.txt');
+
+    try {
+      const result = parseJsonText(
+        await startLogcatSession(
+          {
+            sessionId: `fast-exit-${process.pid}-${Date.now()}`,
+            deviceId: 'emulator-5554',
+            outputPath
+          },
+          () =>
+            spawn(process.execPath, ['-e', 'process.stderr.write("offline\\n"); process.exit(1);'], {
+              windowsHide: true
+            })
+        )
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('returns JSON failure and removes output when logcat adb process cannot spawn', async () => {
