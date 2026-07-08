@@ -2,11 +2,23 @@ import { describe, expect, it } from 'vitest';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
+import { jsonText } from '../src/tools/handlers.js';
 
 describe('MCP server bootstrap', () => {
   it('creates the androidbuildmcp server', () => {
     const server = createServer();
     expect(server).toBeDefined();
+  });
+
+  it('serializes JSON text content', () => {
+    expect(jsonText({ ok: true, value: 1 })).toEqual({
+      content: [
+        {
+          type: 'text',
+          text: '{\n  "ok": true,\n  "value": 1\n}'
+        }
+      ]
+    });
   });
 
   it('detects CLI entrypoint from file URLs and local paths', () => {

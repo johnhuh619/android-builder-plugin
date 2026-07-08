@@ -3,12 +3,253 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import {
+  handleAssembleDebug,
+  handleCaptureLogcat,
+  handleDetectProject,
+  handleDumpUiHierarchy,
+  handleFindApk,
+  handleFindUiElement,
+  handleGetAppModules,
+  handleGetDeviceInfo,
+  handleInstallApk,
+  handleLaunchApp,
+  handleListDevices,
+  handleListGradleTasks,
+  handlePressKey,
+  handleRunGradle,
+  handleScreenshot,
+  handleSwipe,
+  handleTap,
+  handleTapElement,
+  handleTypeText
+} from './tools/handlers.js';
 
 export function createServer(): McpServer {
-  return new McpServer({
+  const server = new McpServer({
     name: 'androidbuildmcp',
     version: '0.1.0'
   });
+
+  server.registerTool(
+    'detect_project',
+    {
+      description: 'Detect Gradle root, app modules, Gradle executable, and applicationId candidates.',
+      inputSchema: { cwd: z.string() }
+    },
+    handleDetectProject
+  );
+
+  server.registerTool(
+    'list_gradle_tasks',
+    {
+      description: 'Run Gradle tasks --all for the detected project.',
+      inputSchema: { cwd: z.string() }
+    },
+    handleListGradleTasks
+  );
+
+  server.registerTool(
+    'get_app_modules',
+    {
+      description: 'Return detected Android application modules.',
+      inputSchema: { cwd: z.string() }
+    },
+    handleGetAppModules
+  );
+
+  server.registerTool(
+    'run_gradle',
+    {
+      description: 'Run an explicit Gradle argument array in the detected Gradle root.',
+      inputSchema: { cwd: z.string(), args: z.array(z.string()) }
+    },
+    handleRunGradle
+  );
+
+  server.registerTool(
+    'assemble_debug',
+    {
+      description: 'Build the debug APK for an Android app module.',
+      inputSchema: { cwd: z.string(), module: z.string().optional() }
+    },
+    handleAssembleDebug
+  );
+
+  server.registerTool(
+    'run_unit_tests',
+    {
+      description: 'Run unit tests through Gradle.',
+      inputSchema: { cwd: z.string(), module: z.string().optional() }
+    },
+    (input) =>
+      handleRunGradle({
+        cwd: input.cwd,
+        args: input.module ? [`:${input.module}:testDebugUnitTest`] : ['testDebugUnitTest']
+      })
+  );
+
+  server.registerTool(
+    'run_instrumented_tests',
+    {
+      description: 'Run Android instrumentation tests through Gradle.',
+      inputSchema: { cwd: z.string(), module: z.string().optional() }
+    },
+    (input) =>
+      handleRunGradle({
+        cwd: input.cwd,
+        args: input.module ? [`:${input.module}:connectedDebugAndroidTest`] : ['connectedDebugAndroidTest']
+      })
+  );
+
+  server.registerTool(
+    'find_apk',
+    {
+      description: 'Find built APK artifacts for a module and variant.',
+      inputSchema: { cwd: z.string(), module: z.string().optional(), variant: z.string().optional() }
+    },
+    handleFindApk
+  );
+
+  server.registerTool(
+    'list_devices',
+    {
+      description: 'List connected Android devices through adb devices -l.',
+      inputSchema: {}
+    },
+    handleListDevices
+  );
+
+  server.registerTool(
+    'get_device_info',
+    {
+      description: 'Return Android device properties from adb shell getprop.',
+      inputSchema: { deviceId: z.string() }
+    },
+    handleGetDeviceInfo
+  );
+
+  server.registerTool(
+    'install_apk',
+    {
+      description: 'Install an APK on a specific device.',
+      inputSchema: { deviceId: z.string(), apkPath: z.string() }
+    },
+    handleInstallApk
+  );
+
+  server.registerTool(
+    'launch_app',
+    {
+      description: 'Launch an app by package name and optional activity.',
+      inputSchema: { deviceId: z.string(), packageName: z.string(), activity: z.string().optional() }
+    },
+    handleLaunchApp
+  );
+
+  server.registerTool(
+    'capture_logcat',
+    {
+      description: 'Capture bounded logcat output and summarize crash lines.',
+      inputSchema: { deviceId: z.string(), packageName: z.string().optional(), lines: z.number().int().positive().optional() }
+    },
+    handleCaptureLogcat
+  );
+
+  server.registerTool(
+    'screenshot',
+    {
+      description: 'Capture a PNG screenshot artifact from a device.',
+      inputSchema: { deviceId: z.string(), outputPath: z.string() }
+    },
+    handleScreenshot
+  );
+
+  server.registerTool(
+    'dump_ui_hierarchy',
+    {
+      description: 'Dump UIAutomator hierarchy XML to an artifact path.',
+      inputSchema: { deviceId: z.string(), outputPath: z.string() }
+    },
+    handleDumpUiHierarchy
+  );
+
+  server.registerTool(
+    'find_ui_element',
+    {
+      description: 'Find one UI element in a saved UIAutomator hierarchy XML artifact.',
+      inputSchema: {
+        hierarchyPath: z.string(),
+        text: z.string().optional(),
+        resourceId: z.string().optional(),
+        className: z.string().optional(),
+        contentDescription: z.string().optional()
+      }
+    },
+    handleFindUiElement
+  );
+
+  server.registerTool(
+    'tap',
+    {
+      description: 'Tap raw screen coordinates on a device.',
+      inputSchema: { deviceId: z.string(), x: z.number().int(), y: z.number().int() }
+    },
+    handleTap
+  );
+
+  server.registerTool(
+    'tap_element',
+    {
+      description: 'Find an element in hierarchy XML and tap its bounds center.',
+      inputSchema: {
+        deviceId: z.string(),
+        hierarchyPath: z.string(),
+        text: z.string().optional(),
+        resourceId: z.string().optional(),
+        className: z.string().optional(),
+        contentDescription: z.string().optional()
+      }
+    },
+    handleTapElement
+  );
+
+  server.registerTool(
+    'type_text',
+    {
+      description: 'Type text through adb input text.',
+      inputSchema: { deviceId: z.string(), text: z.string() }
+    },
+    handleTypeText
+  );
+
+  server.registerTool(
+    'swipe',
+    {
+      description: 'Swipe between two raw coordinate points.',
+      inputSchema: {
+        deviceId: z.string(),
+        x1: z.number().int(),
+        y1: z.number().int(),
+        x2: z.number().int(),
+        y2: z.number().int(),
+        durationMs: z.number().int().positive().optional()
+      }
+    },
+    handleSwipe
+  );
+
+  server.registerTool(
+    'press_key',
+    {
+      description: 'Press an Android key event code.',
+      inputSchema: { deviceId: z.string(), keyCode: z.string() }
+    },
+    handlePressKey
+  );
+
+  return server;
 }
 
 export async function main(): Promise<void> {
