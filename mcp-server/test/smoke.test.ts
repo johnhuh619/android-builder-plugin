@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
 import {
@@ -257,12 +258,34 @@ describe('MCP server bootstrap', () => {
             deviceId: 'emulator-5554',
             outputPath
           },
-          () =>
-            spawn(
-              process.execPath,
-              ['-e', 'process.stdout.write("ready\\n"); setInterval(() => process.stdout.write("tick\\n"), 50);'],
-              { windowsHide: true }
-            )
+          () => {
+            const stdout = new PassThrough();
+            const stderr = new PassThrough();
+            const child = Object.assign(new PassThrough(), {
+              stdout,
+              stderr,
+              pid: 12345,
+              exitCode: null as number | null,
+              signalCode: null as NodeJS.Signals | null,
+              kill: () => {
+                setTimeout(() => {
+                  stdout.write('closed\n');
+                  stdout.end();
+                  stderr.end();
+                  child.exitCode = 0;
+                  child.emit('close', 0, null);
+                }, 150);
+                return true;
+              }
+            });
+
+            queueMicrotask(() => {
+              child.emit('spawn');
+              stdout.write('ready\n');
+            });
+
+            return child as unknown as ReturnType<typeof spawn>;
+          }
         )
       );
 
@@ -272,7 +295,9 @@ describe('MCP server bootstrap', () => {
 
       expect(stop.ok).toBe(true);
       expect(stop.stopped).toBe(true);
-      expect(readFileSync(outputPath, 'utf8')).toContain('ready');
+      const output = readFileSync(outputPath, 'utf8');
+      expect(output).toContain('ready');
+      expect(output).toContain('closed');
     } finally {
       await handleStopLogcat({ sessionId });
       rmSync(tempDir, { recursive: true, force: true });
@@ -301,6 +326,36 @@ describe('MCP server bootstrap', () => {
       expect(result.ok).toBe(false);
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not delete a logcat output file created during exclusive open race', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'logcat.txt');
+
+    try {
+      const result = parseJsonText(
+        await startLogcatSession(
+          {
+            sessionId: `race-output-${process.pid}-${Date.now()}`,
+            deviceId: 'emulator-5554',
+            outputPath
+          },
+          () =>
+            spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+              windowsHide: true
+            }),
+          {
+            beforeOpenStream: () => writeFileSync(outputPath, 'external', 'utf8')
+          }
+        )
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(readFileSync(outputPath, 'utf8')).toBe('external');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

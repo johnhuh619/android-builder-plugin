@@ -477,9 +477,14 @@ interface LogcatStartInput {
   outputPath: string;
 }
 
+export interface LogcatStartTestHooks {
+  beforeOpenStream?: (outputPath: string) => void;
+}
+
 export async function startLogcatSession(
   input: LogcatStartInput,
-  spawnProcess: SpawnLogcatProcess = spawn
+  spawnProcess: SpawnLogcatProcess = spawn,
+  hooks: LogcatStartTestHooks = {}
 ): Promise<JsonTextContent> {
   if (logcatSessions.has(input.sessionId)) {
     return jsonText(
@@ -488,6 +493,8 @@ export async function startLogcatSession(
       ])
     );
   }
+
+  hooks.beforeOpenStream?.(input.outputPath);
 
   const stream = await createExclusiveOutputStream('start logcat', input.outputPath);
   if ('ok' in stream) {
