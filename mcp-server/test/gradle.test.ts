@@ -56,6 +56,21 @@ describe('Gradle project detection', () => {
     }
   });
 
+  it('prefers ancestor settings files over module build files', async () => {
+    const root = await createAndroidFixture();
+
+    try {
+      const project = await detectProject(join(root, 'app'));
+
+      expect(project.gradleRoot).toBe(root);
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe('app');
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.demo']);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps nested module names normalized with path separators', async () => {
     const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
 

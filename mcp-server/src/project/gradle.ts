@@ -126,15 +126,20 @@ function findApksRecursively(dir: string): string[] {
 
 export function findGradleRoot(startCwd: string): string {
   let current = resolve(startCwd);
+  let nearestBuildRoot: string | null = null;
 
   while (true) {
-    if (firstExistingFile(current, SETTINGS_FILES) || firstExistingFile(current, BUILD_FILES)) {
+    if (firstExistingFile(current, SETTINGS_FILES)) {
       return current;
+    }
+
+    if (!nearestBuildRoot && firstExistingFile(current, BUILD_FILES)) {
+      nearestBuildRoot = current;
     }
 
     const parent = dirname(current);
     if (parent === current) {
-      return resolve(startCwd);
+      return nearestBuildRoot ?? resolve(startCwd);
     }
 
     current = parent;
