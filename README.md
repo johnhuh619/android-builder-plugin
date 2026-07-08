@@ -32,6 +32,13 @@ python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plu
 
 Phase 1 requires Android SDK platform-tools for live device workflows.
 
+## Host Handoff
+
+Use the host handoff guide when moving this plugin work to another machine,
+including a MacBook:
+
+- [Host handoff guide](docs/handoff/2026-07-09-host-handoff.md)
+
 ## Phase 1 Verification
 
 Run static verification:
