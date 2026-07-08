@@ -31,3 +31,26 @@ python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plu
 ```
 
 Phase 1 requires Android SDK platform-tools for live device workflows.
+
+## Phase 1 Verification
+
+Run static verification:
+
+```powershell
+npm --prefix mcp-server install
+npm --prefix mcp-server test
+npm --prefix mcp-server run build
+python C:\Users\Jaewon\.codex\skills\.system\plugin-creator\scripts\validate_plugin.py C:\Users\Jaewon\plugins\build-android-apps\.worktrees\phase1-debugger-core
+```
+
+Run a live Android smoke test only when Android SDK and a device or emulator are available:
+
+1. Open a Native Android project.
+2. Build this MCP server with `npm --prefix mcp-server run build`.
+3. Ask Codex to use Build Android Apps to detect the project.
+4. Confirm `list_devices` returns the intended `deviceId`.
+5. Build with `assemble_debug`.
+6. Install with `install_apk`.
+7. Launch with `launch_app`.
+8. Capture `capture_logcat`, `screenshot`, and `dump_ui_hierarchy`.
+9. Find and tap one visible UI element with `find_ui_element` and `tap_element`.
