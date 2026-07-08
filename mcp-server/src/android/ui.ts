@@ -74,6 +74,10 @@ export function parseUiHierarchy(xml: string): UiNode[] {
 }
 
 export function findUiElement(nodes: UiNode[], query: UiQuery): UiNode | null {
+  if (!hasSelector(query)) {
+    return null;
+  }
+
   return nodes.find((node) => matchesQuery(node, query)) ?? null;
 }
 
@@ -101,16 +105,28 @@ function matchesQuery(node: UiNode, query: UiQuery): boolean {
   );
 }
 
+function hasSelector(query: UiQuery): boolean {
+  return (
+    hasValue(query.text) ||
+    hasValue(query.resourceId) ||
+    hasValue(query.className) ||
+    hasValue(query.contentDescription)
+  );
+}
+
+function hasValue(queryValue: string | undefined): boolean {
+  return queryValue !== undefined && queryValue !== '';
+}
+
 function matchesField(value: string, queryValue: string | undefined): boolean {
-  return queryValue === undefined || value === queryValue;
+  return queryValue === undefined || (queryValue !== '' && value === queryValue);
 }
 
 function matchesResourceId(resourceId: string, queryResourceId: string | undefined): boolean {
   return (
     queryResourceId === undefined ||
-    resourceId === queryResourceId ||
-    resourceId.endsWith(`/${queryResourceId}`) ||
-    resourceId.endsWith(`:id/${queryResourceId}`)
+    (queryResourceId !== '' &&
+      (resourceId === queryResourceId || resourceId.endsWith(`:id/${queryResourceId}`)))
   );
 }
 

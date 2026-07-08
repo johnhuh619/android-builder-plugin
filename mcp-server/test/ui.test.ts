@@ -71,10 +71,44 @@ describe('ui hierarchy helpers', () => {
     expect(match?.resourceId).toBe('com.example.demo:id/login');
   });
 
+  it('does not match an empty selector', () => {
+    const match = findUiElement(parseUiHierarchy(fixture), {});
+
+    expect(match).toBeNull();
+  });
+
+  it('does not match an empty resource-id selector', () => {
+    const match = findUiElement(parseUiHierarchy(fixture), { resourceId: '' });
+
+    expect(match).toBeNull();
+  });
+
   it('finds an element by resource-id suffix', () => {
     const match = findUiElement(parseUiHierarchy(fixture), { resourceId: 'login' });
 
     expect(match?.resourceId).toBe('com.example.demo:id/login');
+  });
+
+  it('does not match hierarchical resource ids by generic slash suffix', () => {
+    const nodes = [
+      {
+        text: '',
+        resourceId: 'auth/login',
+        className: 'android.widget.Button',
+        packageName: 'com.example.demo',
+        contentDescription: '',
+        bounds: {
+          left: 0,
+          top: 0,
+          right: 100,
+          bottom: 100
+        }
+      }
+    ];
+
+    const match = findUiElement(nodes, { resourceId: 'login' });
+
+    expect(match).toBeNull();
   });
 
   it('finds an element by content description', () => {
