@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { summarizeCrashLogs } from '../src/android/logcat.js';
+import { buildLogcatCaptureArgs, buildLogcatStreamArgs } from '../src/tools/handlers.js';
 
 describe('logcat helpers', () => {
   it('summarizes fatal AndroidRuntime crash blocks', () => {
@@ -55,5 +56,30 @@ describe('logcat helpers', () => {
         }
       ]
     });
+  });
+});
+
+describe('logcat command argument builders', () => {
+  it('builds capture args with a bounded line count', () => {
+    expect(buildLogcatCaptureArgs('emulator-5554', 250)).toEqual([
+      '-s',
+      'emulator-5554',
+      'logcat',
+      '-d',
+      '-t',
+      '250'
+    ]);
+    expect(buildLogcatCaptureArgs('emulator-5554', 100_000)).toEqual([
+      '-s',
+      'emulator-5554',
+      'logcat',
+      '-d',
+      '-t',
+      '5000'
+    ]);
+  });
+
+  it('builds stream args', () => {
+    expect(buildLogcatStreamArgs('emulator-5554')).toEqual(['-s', 'emulator-5554', 'logcat']);
   });
 });

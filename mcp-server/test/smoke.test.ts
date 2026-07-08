@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,6 +15,8 @@ import {
   handleListGradleTasks,
   handleRunGradle,
   handleScreenshot,
+  handleStartLogcat,
+  handleStopLogcat,
   handleTapElement,
   jsonText
 } from '../src/tools/handlers.js';
@@ -29,13 +31,14 @@ describe('MCP server bootstrap', () => {
     expect(server).toBeDefined();
   });
 
-  it('registers the Task 8 MCP tool set', () => {
+  it('registers the Phase 1 MCP tool set', () => {
     const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
 
     expect(Object.keys(server._registeredTools).sort()).toEqual(
       [
         'assemble_debug',
         'capture_logcat',
+        'clear_app_data',
         'detect_project',
         'dump_ui_hierarchy',
         'find_apk',
@@ -51,10 +54,13 @@ describe('MCP server bootstrap', () => {
         'run_instrumented_tests',
         'run_unit_tests',
         'screenshot',
+        'start_logcat',
+        'stop_logcat',
         'swipe',
         'tap',
         'tap_element',
-        'type_text'
+        'type_text',
+        'uninstall_app'
       ].sort()
     );
   });
@@ -200,6 +206,73 @@ describe('MCP server bootstrap', () => {
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
     } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to overwrite logcat session artifact output files before spawning adb', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'logcat.txt');
+    writeFileSync(outputPath, 'existing', 'utf8');
+
+    try {
+      const result = parseJsonText(
+        await handleStartLogcat({
+          sessionId: 'session-existing-output',
+          deviceId: 'emulator-5554',
+          outputPath
+        })
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns JSON failure when stopping an unknown logcat session', async () => {
+    const result = parseJsonText(await handleStopLogcat({ sessionId: 'missing-session' }));
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('COMMAND_FAILED');
+  });
+
+  it('returns JSON failure and removes output when logcat adb process cannot spawn', async () => {
+    const originalAndroidHome = process.env.ANDROID_HOME;
+    const originalAndroidSdkRoot = process.env.ANDROID_SDK_ROOT;
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const outputPath = resolve(tempDir, 'logcat.txt');
+
+    process.env.ANDROID_HOME = resolve(tempDir, 'missing-sdk');
+    delete process.env.ANDROID_SDK_ROOT;
+
+    try {
+      const result = parseJsonText(
+        await handleStartLogcat({
+          sessionId: `spawn-failure-${process.pid}-${Date.now()}`,
+          deviceId: 'emulator-5554',
+          outputPath
+        })
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      if (originalAndroidHome === undefined) {
+        delete process.env.ANDROID_HOME;
+      } else {
+        process.env.ANDROID_HOME = originalAndroidHome;
+      }
+
+      if (originalAndroidSdkRoot === undefined) {
+        delete process.env.ANDROID_SDK_ROOT;
+      } else {
+        process.env.ANDROID_SDK_ROOT = originalAndroidSdkRoot;
+      }
+
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

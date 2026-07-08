@@ -8,6 +8,7 @@ import {
   gradleTaskForModule,
   handleAssembleDebug,
   handleCaptureLogcat,
+  handleClearAppData,
   handleDetectProject,
   handleDumpUiHierarchy,
   handleFindApk,
@@ -21,10 +22,13 @@ import {
   handlePressKey,
   handleRunGradle,
   handleScreenshot,
+  handleStartLogcat,
+  handleStopLogcat,
   handleSwipe,
   handleTap,
   handleTapElement,
-  handleTypeText
+  handleTypeText,
+  handleUninstallApp
 } from './tools/handlers.js';
 
 export function createServer(): McpServer {
@@ -147,6 +151,42 @@ export function createServer(): McpServer {
       inputSchema: { deviceId: z.string(), packageName: z.string(), activity: z.string().optional() }
     },
     handleLaunchApp
+  );
+
+  server.registerTool(
+    'clear_app_data',
+    {
+      description: 'Explicitly clear app data for a package on a specific device.',
+      inputSchema: { deviceId: z.string(), packageName: z.string() }
+    },
+    handleClearAppData
+  );
+
+  server.registerTool(
+    'uninstall_app',
+    {
+      description: 'Explicitly uninstall a package from a specific device.',
+      inputSchema: { deviceId: z.string(), packageName: z.string() }
+    },
+    handleUninstallApp
+  );
+
+  server.registerTool(
+    'start_logcat',
+    {
+      description: 'Start a tracked long-running logcat session and write output to a file.',
+      inputSchema: { sessionId: z.string(), deviceId: z.string(), outputPath: z.string() }
+    },
+    handleStartLogcat
+  );
+
+  server.registerTool(
+    'stop_logcat',
+    {
+      description: 'Stop a tracked long-running logcat session.',
+      inputSchema: { sessionId: z.string() }
+    },
+    handleStopLogcat
   );
 
   server.registerTool(

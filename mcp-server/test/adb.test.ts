@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getAdbCommandEnv, parseAdbDevices, resolveAdbExecutable } from '../src/android/adb.js';
+import { buildDeviceInfoArgs, buildPackageActionArgs } from '../src/tools/handlers.js';
 
 describe('adb helpers', () => {
   it('parses adb devices -l output with details and emulator metadata', () => {
@@ -76,5 +77,28 @@ describe('adb helpers', () => {
         process.env.ANDROID_HOME = originalAndroidHome;
       }
     }
+  });
+});
+
+describe('ADB command argument builders', () => {
+  it('builds device info args without Gradle dependency', () => {
+    expect(buildDeviceInfoArgs('emulator-5554')).toEqual(['-s', 'emulator-5554', 'shell', 'getprop']);
+  });
+
+  it('builds explicit package action args', () => {
+    expect(buildPackageActionArgs('emulator-5554', 'clear', 'com.example.demo')).toEqual([
+      '-s',
+      'emulator-5554',
+      'shell',
+      'pm',
+      'clear',
+      'com.example.demo'
+    ]);
+    expect(buildPackageActionArgs('emulator-5554', 'uninstall', 'com.example.demo')).toEqual([
+      '-s',
+      'emulator-5554',
+      'uninstall',
+      'com.example.demo'
+    ]);
   });
 });

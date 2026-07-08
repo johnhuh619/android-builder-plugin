@@ -1,6 +1,18 @@
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  constants,
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  type WriteStream
+} from 'node:fs';
 import { dirname } from 'node:path';
-import { adb, listDevices, parseAdbDevices } from '../android/adb.js';
+import { adb, listDevices, parseAdbDevices, resolveAdbExecutable } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
@@ -8,6 +20,8 @@ import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure } from '../shared/result.js';
 
 type JsonTextContent = { content: [{ type: 'text'; text: string }] };
+
+const logcatSessions = new Map<string, ChildProcessWithoutNullStreams>();
 
 interface ProjectInput {
   cwd: string;
@@ -116,6 +130,53 @@ function writeTextArtifact(command: string, outputPath: string, content: string)
   }
 }
 
+async function createExclusiveOutputStream(command: string, outputPath: string): Promise<WriteStream | Failure> {
+  const output = prepareArtifactOutputPath(command, outputPath);
+  if (!output.ok) {
+    return output;
+  }
+
+  const stream = createWriteStream(outputPath, { flags: 'wx' });
+
+  try {
+    await once(stream, 'open');
+    return stream;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    stream.destroy();
+    removeTempArtifact(outputPath);
+    return artifactWriteFailure(command, outputPath, message);
+  }
+}
+
+function waitForChildSpawn(child: ChildProcessWithoutNullStreams): Promise<Error | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const finish = (error: Error | null): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      child.off('spawn', onSpawn);
+      child.off('error', onError);
+      resolve(error);
+    };
+
+    const onSpawn = (): void => finish(null);
+    const onError = (error: Error): void => finish(error);
+
+    child.once('spawn', onSpawn);
+    child.once('error', onError);
+  });
+}
+
+function closeLogcatSession(sessionId: string, stream: WriteStream): void {
+  stream.end();
+  logcatSessions.delete(sessionId);
+}
+
 function detectProjectForHandler(cwd: string, command: string): DetectedProject | Failure {
   try {
     return detectProject(cwd);
@@ -136,6 +197,27 @@ function remoteArtifactPath(prefix: string, extension: string): string {
 
 async function removeRemoteArtifact(deviceId: string, remotePath: string): Promise<void> {
   await adb(['-s', deviceId, 'shell', 'rm', '-f', remotePath], { timeoutMs: 15_000 });
+}
+
+export function buildDeviceInfoArgs(deviceId: string): string[] {
+  return ['-s', deviceId, 'shell', 'getprop'];
+}
+
+export function buildPackageActionArgs(deviceId: string, action: 'clear' | 'uninstall', packageName: string): string[] {
+  if (action === 'clear') {
+    return ['-s', deviceId, 'shell', 'pm', 'clear', packageName];
+  }
+
+  return ['-s', deviceId, 'uninstall', packageName];
+}
+
+export function buildLogcatCaptureArgs(deviceId: string, lines: number): string[] {
+  const boundedLines = Math.min(Math.max(Math.trunc(lines), 1), 5_000);
+  return ['-s', deviceId, 'logcat', '-d', '-t', String(boundedLines)];
+}
+
+export function buildLogcatStreamArgs(deviceId: string): string[] {
+  return ['-s', deviceId, 'logcat'];
 }
 
 export async function handleDetectProject(input: ProjectInput): Promise<JsonTextContent> {
@@ -242,7 +324,7 @@ export async function handleListDevices(): Promise<JsonTextContent> {
 }
 
 export async function handleGetDeviceInfo(input: { deviceId: string }): Promise<JsonTextContent> {
-  const result = await adb(['-s', input.deviceId, 'shell', 'getprop'], { timeoutMs: 30_000 });
+  const result = await adb(buildDeviceInfoArgs(input.deviceId), { timeoutMs: 30_000 });
 
   if (!result.ok) {
     return jsonText(result);
@@ -280,13 +362,22 @@ export async function handleLaunchApp(input: {
   return jsonText(await adb(args, { timeoutMs: 30_000, classificationOnFailure: 'APP_LAUNCH_FAILED' }));
 }
 
+export async function handleClearAppData(input: { deviceId: string; packageName: string }): Promise<JsonTextContent> {
+  return jsonText(await adb(buildPackageActionArgs(input.deviceId, 'clear', input.packageName), { timeoutMs: 30_000 }));
+}
+
+export async function handleUninstallApp(input: { deviceId: string; packageName: string }): Promise<JsonTextContent> {
+  return jsonText(
+    await adb(buildPackageActionArgs(input.deviceId, 'uninstall', input.packageName), { timeoutMs: 60_000 })
+  );
+}
+
 export async function handleCaptureLogcat(input: {
   deviceId: string;
   packageName?: string;
   lines?: number;
 }): Promise<JsonTextContent> {
-  const lineCount = String(input.lines ?? 400);
-  const result = await adb(['-s', input.deviceId, 'logcat', '-d', '-t', lineCount], {
+  const result = await adb(buildLogcatCaptureArgs(input.deviceId, input.lines ?? 400), {
     timeoutMs: 30_000,
     classificationOnFailure: 'LOGCAT_CAPTURE_FAILED'
   });
@@ -303,6 +394,75 @@ export async function handleCaptureLogcat(input: {
     : result.stdout;
 
   return jsonText(ok({ logcat, summary: summarizeCrashLogs(logcat) }));
+}
+
+export async function handleStartLogcat(input: {
+  sessionId: string;
+  deviceId: string;
+  outputPath: string;
+}): Promise<JsonTextContent> {
+  if (logcatSessions.has(input.sessionId)) {
+    return jsonText(
+      fail('COMMAND_FAILED', 'start logcat', null, '', `Session ${input.sessionId} already exists`, [
+        'Stop the existing session before starting another session with the same id.'
+      ])
+    );
+  }
+
+  const stream = await createExclusiveOutputStream('start logcat', input.outputPath);
+  if ('ok' in stream) {
+    return jsonText(stream);
+  }
+
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(resolveAdbExecutable(), buildLogcatStreamArgs(input.deviceId), {
+      shell: false,
+      windowsHide: true
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    stream.destroy();
+    removeTempArtifact(input.outputPath);
+    return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', message));
+  }
+
+  child.stdout.pipe(stream);
+  child.stderr.pipe(stream);
+  const spawnError = await waitForChildSpawn(child);
+  if (spawnError) {
+    stream.destroy();
+    removeTempArtifact(input.outputPath);
+    return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', spawnError.message));
+  }
+
+  logcatSessions.set(input.sessionId, child);
+
+  let closed = false;
+  const cleanup = (): void => {
+    if (closed) {
+      return;
+    }
+
+    closed = true;
+    closeLogcatSession(input.sessionId, stream);
+  };
+
+  child.once('error', cleanup);
+  child.once('close', cleanup);
+
+  return jsonText(ok({ sessionId: input.sessionId, pid: child.pid ?? null, outputPath: input.outputPath }));
+}
+
+export async function handleStopLogcat(input: { sessionId: string }): Promise<JsonTextContent> {
+  const child = logcatSessions.get(input.sessionId);
+  if (!child) {
+    return jsonText(fail('COMMAND_FAILED', 'stop logcat', null, '', `Session ${input.sessionId} does not exist`));
+  }
+
+  child.kill('SIGTERM');
+  logcatSessions.delete(input.sessionId);
+  return jsonText(ok({ sessionId: input.sessionId, stopped: true }));
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
