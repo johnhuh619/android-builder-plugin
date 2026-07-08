@@ -1,0 +1,33 @@
+import { describe, expect, it } from 'vitest';
+import { summarizeCrashLogs } from '../src/android/logcat.js';
+
+describe('logcat helpers', () => {
+  it('summarizes fatal AndroidRuntime crash blocks', () => {
+    const output = [
+      '07-08 12:00:00.000  1000  1000 E AndroidRuntime: FATAL EXCEPTION: main',
+      '07-08 12:00:00.000  1000  1000 E AndroidRuntime: Process: com.example.demo, PID: 42',
+      '07-08 12:00:00.000  1000  1000 E AndroidRuntime: java.lang.IllegalStateException: boom',
+      '07-08 12:00:00.000  1000  1000 E AndroidRuntime: \tat com.example.demo.MainActivity.onCreate(MainActivity.kt:12)',
+      '07-08 12:00:00.000  1000  1000 E AndroidRuntime: \tat android.app.Activity.performCreate(Activity.java:9000)',
+      '07-08 12:00:00.100  1000  1000 W ActivityTaskManager: Force finishing activity'
+    ].join('\n');
+
+    expect(summarizeCrashLogs(output)).toEqual({
+      errorLineCount: 5,
+      crashes: [
+        {
+          process: 'com.example.demo',
+          exception: 'java.lang.IllegalStateException: boom',
+          topFrame: 'at com.example.demo.MainActivity.onCreate(MainActivity.kt:12)',
+          lines: [
+            '07-08 12:00:00.000  1000  1000 E AndroidRuntime: FATAL EXCEPTION: main',
+            '07-08 12:00:00.000  1000  1000 E AndroidRuntime: Process: com.example.demo, PID: 42',
+            '07-08 12:00:00.000  1000  1000 E AndroidRuntime: java.lang.IllegalStateException: boom',
+            '07-08 12:00:00.000  1000  1000 E AndroidRuntime: \tat com.example.demo.MainActivity.onCreate(MainActivity.kt:12)',
+            '07-08 12:00:00.000  1000  1000 E AndroidRuntime: \tat android.app.Activity.performCreate(Activity.java:9000)'
+          ]
+        }
+      ]
+    });
+  });
+});
