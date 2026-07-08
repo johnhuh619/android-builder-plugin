@@ -163,24 +163,50 @@ describe('Gradle project detection', () => {
     const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
 
     try {
-      await mkdir(join(root, 'modules', 'wear'), { recursive: true });
+      await mkdir(join(root, 'modules', 'wear', 'build', 'outputs', 'apk', 'debug'), { recursive: true });
       await writeFile(
         join(root, 'settings.gradle.kts'),
-        ['include(":wear")', 'project(":wear").projectDir = file("modules/wear")'].join('\n'),
+        [
+          'include(":wear")',
+          '// include(":old")',
+          'project(":wear").projectDir = file("modules/wear")',
+          '// project(":old").projectDir = file("modules/old")'
+        ].join('\n'),
         'utf8'
       );
       await writeFile(
         join(root, 'modules', 'wear', 'build.gradle.kts'),
-        'plugins { id("com.android.application") }\nandroid { defaultConfig { applicationId = "com.example.wear" } }\n',
+        [
+          'plugins { id("com.android.application") }',
+          'android {',
+          '  defaultConfig {',
+          '    // applicationId = "com.old"',
+          '    applicationId = "com.example.wear"',
+          '  }',
+          '}'
+        ].join('\n'),
         'utf8'
       );
+      await mkdir(join(root, 'modules', 'old'), { recursive: true });
+      await writeFile(
+        join(root, 'modules', 'old', 'build.gradle.kts'),
+        'plugins { id("com.android.application") }\nandroid { defaultConfig { applicationId = "com.old" } }\n',
+        'utf8'
+      );
+      await writeFile(join(root, 'modules', 'wear', 'build', 'outputs', 'apk', 'debug', 'wear-debug.apk'), '', 'utf8');
 
       const project = await detectProject(root);
+      const apks = await findApks(root, 'wear', 'debug');
 
       expect(project.appModules).toHaveLength(1);
       expect(project.appModules[0]?.name).toBe('wear');
       expect(project.appModules[0]?.path.endsWith(join('modules', 'wear'))).toBe(true);
       expect(project.appModules[0]?.applicationIds).toEqual(['com.example.wear']);
+      expect(project.appModules.map((module) => module.name)).not.toContain('old');
+      expect(apks).toHaveLength(1);
+      expect(apks[0]?.endsWith(join('modules', 'wear', 'build', 'outputs', 'apk', 'debug', 'wear-debug.apk'))).toBe(
+        true
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

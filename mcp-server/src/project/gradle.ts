@@ -56,12 +56,13 @@ function isAndroidApplicationBuild(buildContents: string): boolean {
 }
 
 function parseProjectDirMappings(contents: string): Map<string, string> {
+  const uncommented = stripGradleComments(contents);
   const mappings = new Map<string, string>();
   const mappingPattern =
     /\bproject\s*\(\s*['"](:?[^'"]+)['"]\s*\)\s*\.\s*projectDir\s*=\s*file\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
   let match: RegExpExecArray | null;
 
-  while ((match = mappingPattern.exec(contents)) !== null) {
+  while ((match = mappingPattern.exec(uncommented)) !== null) {
     mappings.set(normalizeModuleName(match[1] ?? ''), match[2] ?? '');
   }
 
@@ -145,11 +146,12 @@ export function findSettingsFile(root: string): string | null {
 }
 
 export function parseSettingsModules(contents: string): string[] {
+  const uncommented = stripGradleComments(contents);
   const modules = new Set<string>();
   const includePattern = /\binclude\s*(?:\(([^)]*)\)|([^\r\n]+))/g;
   let includeMatch: RegExpExecArray | null;
 
-  while ((includeMatch = includePattern.exec(contents)) !== null) {
+  while ((includeMatch = includePattern.exec(uncommented)) !== null) {
     const includeArgs = includeMatch[1] ?? includeMatch[2] ?? '';
     const modulePattern = /['"](:?[^'"]+)['"]/g;
     let moduleMatch: RegExpExecArray | null;
@@ -190,12 +192,13 @@ export function gradleExecutable(root: string): string {
 }
 
 export function inferApplicationIds(buildContents: string): string[] {
+  const uncommented = stripGradleComments(buildContents);
   const ids = new Set<string>();
   const patterns = [/applicationId\s*=\s*["']([^"']+)["']/g, /applicationId\s+["']([^"']+)["']/g];
 
   for (const pattern of patterns) {
     let match: RegExpExecArray | null;
-    while ((match = pattern.exec(buildContents)) !== null) {
+    while ((match = pattern.exec(uncommented)) !== null) {
       ids.add(match[1] ?? '');
     }
   }
@@ -244,7 +247,12 @@ export function detectProject(cwd: string): DetectedProject {
 }
 
 export function findApks(root: string, moduleName: string, variant = 'debug'): string[] {
-  const apkRoot = join(resolve(root), moduleNameToPath(normalizeModuleName(moduleName)), 'build', 'outputs', 'apk');
+  const gradleRoot = resolve(root);
+  const normalizedModuleName = normalizeModuleName(moduleName);
+  const settingsFile = findSettingsFile(gradleRoot);
+  const projectDirMappings = settingsFile ? parseProjectDirMappings(readFileSync(settingsFile, 'utf8')) : new Map<string, string>();
+  const modulePath = resolve(gradleRoot, projectDirMappings.get(normalizedModuleName) ?? moduleNameToPath(normalizedModuleName));
+  const apkRoot = join(modulePath, 'build', 'outputs', 'apk');
 
   if (!existsSync(apkRoot)) {
     return [];
