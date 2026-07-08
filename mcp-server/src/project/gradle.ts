@@ -50,7 +50,8 @@ function stripGradleComments(contents: string): string {
 function hasAppliedAndroidApplicationPlugin(contents: string): boolean {
   const pluginPatterns = [
     /\bid\s*(?:\(\s*["']com\.android\.application["']\s*\)|\s+["']com\.android\.application["'])/g,
-    /\balias\s*\(\s*libs\.plugins\.android\.application\s*\)/g
+    /\balias\s*\(\s*libs\.plugins\.android\.application\s*\)/g,
+    /\bapply\s+plugin\s*:\s*["']com\.android\.application["']/g
   ];
 
   for (const pluginPattern of pluginPatterns) {

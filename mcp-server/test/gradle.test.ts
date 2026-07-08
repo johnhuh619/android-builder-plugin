@@ -213,6 +213,48 @@ describe('Gradle project detection', () => {
     }
   });
 
+  it('detects legacy Groovy Android application plugin declarations without matching comments', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
+
+    try {
+      await mkdir(join(root, 'app'), { recursive: true });
+      await mkdir(join(root, 'library'), { recursive: true });
+      await writeFile(join(root, 'settings.gradle'), 'include ":app", ":library"\n', 'utf8');
+      await writeFile(
+        join(root, 'app', 'build.gradle'),
+        [
+          "apply plugin: 'com.android.application'",
+          '',
+          'android {',
+          '  defaultConfig {',
+          "    applicationId 'com.example.legacy'",
+          '  }',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+      await writeFile(
+        join(root, 'library', 'build.gradle'),
+        [
+          "apply plugin: 'java-library'",
+          '',
+          "// apply plugin: 'com.android.application'",
+          'android { defaultConfig { applicationId "com.example.library" } }'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const project = await detectProject(root);
+
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe('app');
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.legacy']);
+      expect(project.appModules.map((module) => module.name)).not.toContain('library');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('ignores root Android application plugin declarations with apply false', async () => {
     const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
 
