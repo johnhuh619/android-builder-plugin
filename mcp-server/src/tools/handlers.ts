@@ -241,7 +241,23 @@ export async function handleDumpUiHierarchy(input: { deviceId: string; outputPat
 
 function loadUiHierarchy(input: UiElementInput, command: string) {
   try {
-    return ok({ nodes: parseUiHierarchy(readFileSync(input.hierarchyPath, 'utf8')) });
+    const nodes = parseUiHierarchy(readFileSync(input.hierarchyPath, 'utf8'));
+
+    if (nodes.length === 0) {
+      return fail(
+        'UI_HIERARCHY_UNAVAILABLE',
+        command,
+        null,
+        '',
+        `No UIAutomator nodes found in ${input.hierarchyPath}`,
+        [
+          'Capture a fresh UI hierarchy.',
+          'Verify the hierarchy artifact contains UIAutomator XML with a hierarchy root and node entries.'
+        ]
+      );
+    }
+
+    return ok({ nodes });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
 

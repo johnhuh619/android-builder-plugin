@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
@@ -61,6 +63,22 @@ describe('MCP server bootstrap', () => {
     const result = parseJsonText(
       await handleFindUiElement({
         hierarchyPath: resolve('missing-hierarchy.xml'),
+        text: 'Login'
+      })
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('UI_HIERARCHY_UNAVAILABLE');
+  });
+
+  it('returns JSON failure when find_ui_element hierarchy file is not UIAutomator XML', async () => {
+    const tempDir = mkdtempSync(resolve(tmpdir(), 'androidbuildmcp-'));
+    const hierarchyPath = resolve(tempDir, 'invalid-hierarchy.xml');
+    writeFileSync(hierarchyPath, '<not-hierarchy><item text="Login" /></not-hierarchy>', 'utf8');
+
+    const result = parseJsonText(
+      await handleFindUiElement({
+        hierarchyPath,
         text: 'Login'
       })
     );
