@@ -17,6 +17,7 @@ export interface DetectedProject {
 
 const SETTINGS_FILES = ['settings.gradle.kts', 'settings.gradle'] as const;
 const BUILD_FILES = ['build.gradle.kts', 'build.gradle'] as const;
+const ROOT_MODULE_NAME = ':';
 
 interface ModuleReference {
   name: string;
@@ -214,7 +215,10 @@ export function inferApplicationIds(buildContents: string): string[] {
 export function detectAndroidModules(root: string): AndroidModule[] {
   const gradleRoot = resolve(root);
   const settingsFile = findSettingsFile(gradleRoot);
-  const moduleReferences = settingsFile ? settingsModuleReferences(gradleRoot, settingsFile) : childModuleReferences(gradleRoot);
+  const moduleReferences = [
+    { name: ROOT_MODULE_NAME, path: gradleRoot },
+    ...(settingsFile ? settingsModuleReferences(gradleRoot, settingsFile) : childModuleReferences(gradleRoot))
+  ];
   const modules: AndroidModule[] = [];
 
   for (const moduleReference of moduleReferences) {

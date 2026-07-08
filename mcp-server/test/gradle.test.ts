@@ -56,6 +56,45 @@ describe('Gradle project detection', () => {
     }
   });
 
+  it('detects a root Android application project without settings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
+
+    try {
+      await mkdir(join(root, 'build', 'outputs', 'apk', 'debug'), { recursive: true });
+      await writeFile(
+        join(root, 'build.gradle.kts'),
+        [
+          'plugins {',
+          '  id("com.android.application")',
+          '}',
+          '',
+          'android {',
+          '  namespace = "com.example.root"',
+          '  defaultConfig {',
+          '    applicationId = "com.example.root"',
+          '  }',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+      await writeFile(join(root, 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'), '', 'utf8');
+
+      const project = await detectProject(root);
+      const apks = await findApks(root, ':', 'debug');
+
+      expect(project.gradleRoot).toBe(root);
+      expect(project.settingsFile).toBeNull();
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe(':');
+      expect(project.appModules[0]?.path).toBe(root);
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.root']);
+      expect(apks).toHaveLength(1);
+      expect(apks[0]?.endsWith(join('build', 'outputs', 'apk', 'debug', 'app-debug.apk'))).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('prefers ancestor settings files over module build files', async () => {
     const root = await createAndroidFixture();
 
