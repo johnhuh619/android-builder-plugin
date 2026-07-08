@@ -213,6 +213,49 @@ describe('Gradle project detection', () => {
     }
   });
 
+  it('ignores root Android application plugin declarations with apply false', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
+
+    try {
+      await mkdir(join(root, 'app'), { recursive: true });
+      await writeFile(join(root, 'settings.gradle.kts'), 'include(":app")\n', 'utf8');
+      await writeFile(
+        join(root, 'build.gradle.kts'),
+        [
+          'plugins {',
+          '  id("com.android.application") version "8.5.0" apply false',
+          '  alias(libs.plugins.android.application) apply false',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+      await writeFile(
+        join(root, 'app', 'build.gradle.kts'),
+        [
+          'plugins {',
+          '  id("com.android.application")',
+          '}',
+          '',
+          'android {',
+          '  defaultConfig {',
+          '    applicationId = "com.example.realapp"',
+          '  }',
+          '}'
+        ].join('\n'),
+        'utf8'
+      );
+
+      const project = await detectProject(root);
+
+      expect(project.appModules).toHaveLength(1);
+      expect(project.appModules[0]?.name).toBe('app');
+      expect(project.appModules[0]?.applicationIds).toEqual(['com.example.realapp']);
+      expect(project.appModules.map((module) => module.name)).not.toContain(':');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('uses projectDir remappings for included modules', async () => {
     const root = await mkdtemp(join(tmpdir(), 'android-gradle-project-'));
 

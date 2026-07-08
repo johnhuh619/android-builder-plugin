@@ -47,13 +47,29 @@ function stripGradleComments(contents: string): string {
   return contents.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
 }
 
+function hasAppliedAndroidApplicationPlugin(contents: string): boolean {
+  const pluginPatterns = [
+    /\bid\s*(?:\(\s*["']com\.android\.application["']\s*\)|\s+["']com\.android\.application["'])/g,
+    /\balias\s*\(\s*libs\.plugins\.android\.application\s*\)/g
+  ];
+
+  for (const pluginPattern of pluginPatterns) {
+    let match: RegExpExecArray | null;
+    while ((match = pluginPattern.exec(contents)) !== null) {
+      const declaration = contents.slice(match.index).split(/[\r\n}]/, 1)[0] ?? '';
+      if (!/\bapply\s+false\b/.test(declaration)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 function isAndroidApplicationBuild(buildContents: string): boolean {
   const uncommented = stripGradleComments(buildContents);
 
-  return (
-    uncommented.includes('com.android.application') ||
-    /\balias\s*\(\s*libs\.plugins\.android\.application\s*\)/.test(uncommented)
-  );
+  return hasAppliedAndroidApplicationPlugin(uncommented);
 }
 
 function parseProjectDirMappings(contents: string): Map<string, string> {
