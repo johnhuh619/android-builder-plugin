@@ -3,9 +3,9 @@ import { dirname } from 'node:path';
 import { adb, listDevices, parseAdbDevices } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
-import { detectProject, findApks } from '../project/gradle.js';
+import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
 import { runCommand } from '../shared/command.js';
-import { fail, ok } from '../shared/result.js';
+import { fail, ok, type Failure } from '../shared/result.js';
 
 type JsonTextContent = { content: [{ type: 'text'; text: string }] };
 
@@ -116,12 +116,43 @@ function writeTextArtifact(command: string, outputPath: string, content: string)
   }
 }
 
+function detectProjectForHandler(cwd: string, command: string): DetectedProject | Failure {
+  try {
+    return detectProject(cwd);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    return fail('GRADLE_NOT_FOUND', command, null, '', message, [
+      `Check that cwd exists and points inside an Android Gradle project: ${cwd}`,
+      'Run detect_project from the repository root or an Android module directory.'
+    ]);
+  }
+}
+
+function remoteArtifactPath(prefix: string, extension: string): string {
+  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `/sdcard/${prefix}-${suffix}.${extension}`;
+}
+
+async function removeRemoteArtifact(deviceId: string, remotePath: string): Promise<void> {
+  await adb(['-s', deviceId, 'shell', 'rm', '-f', remotePath], { timeoutMs: 15_000 });
+}
+
 export async function handleDetectProject(input: ProjectInput): Promise<JsonTextContent> {
-  return jsonText(ok({ project: detectProject(input.cwd) }));
+  const project = detectProjectForHandler(input.cwd, 'detect project');
+
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
+
+  return jsonText(ok({ project }));
 }
 
 export async function handleListGradleTasks(input: ProjectInput): Promise<JsonTextContent> {
-  const project = detectProject(input.cwd);
+  const project = detectProjectForHandler(input.cwd, 'list gradle tasks');
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
 
   return jsonText(
     await runCommand(project.gradleExecutable, ['tasks', '--all'], {
@@ -133,13 +164,19 @@ export async function handleListGradleTasks(input: ProjectInput): Promise<JsonTe
 }
 
 export async function handleGetAppModules(input: ProjectInput): Promise<JsonTextContent> {
-  const project = detectProject(input.cwd);
+  const project = detectProjectForHandler(input.cwd, 'get app modules');
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
 
   return jsonText(ok({ appModules: project.appModules }));
 }
 
 export async function handleRunGradle(input: ProjectInput & { args: string[] }): Promise<JsonTextContent> {
-  const project = detectProject(input.cwd);
+  const project = detectProjectForHandler(input.cwd, 'run gradle');
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
 
   return jsonText(
     await runCommand(project.gradleExecutable, input.args, {
@@ -151,7 +188,10 @@ export async function handleRunGradle(input: ProjectInput & { args: string[] }):
 }
 
 export async function handleAssembleDebug(input: ModuleInput): Promise<JsonTextContent> {
-  const project = detectProject(input.cwd);
+  const project = detectProjectForHandler(input.cwd, 'assembleDebug');
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
   const module = input.module ?? project.appModules[0]?.name;
 
   if (!module) {
@@ -173,7 +213,10 @@ export async function handleAssembleDebug(input: ModuleInput): Promise<JsonTextC
 }
 
 export async function handleFindApk(input: ModuleInput & { variant?: string }): Promise<JsonTextContent> {
-  const project = detectProject(input.cwd);
+  const project = detectProjectForHandler(input.cwd, 'find apk');
+  if (!('gradleRoot' in project)) {
+    return jsonText(project);
+  }
   const module = input.module ?? project.appModules[0]?.name;
 
   if (!module) {
@@ -268,20 +311,24 @@ export async function handleScreenshot(input: { deviceId: string; outputPath: st
     return jsonText(output);
   }
 
-  const remotePath = '/sdcard/androidbuildmcp-screenshot.png';
+  const remotePath = remoteArtifactPath('androidbuildmcp-screenshot', 'png');
   const capture = await adb(['-s', input.deviceId, 'shell', 'screencap', '-p', remotePath], { timeoutMs: 30_000 });
   if (!capture.ok) {
     return jsonText(capture);
   }
 
-  const tempPath = tempArtifactPath(input.outputPath);
-  const pull = await adb(['-s', input.deviceId, 'pull', remotePath, tempPath], { timeoutMs: 30_000 });
-  if (!pull.ok) {
-    removeTempArtifact(tempPath);
-    return jsonText(pull);
-  }
+  try {
+    const tempPath = tempArtifactPath(input.outputPath);
+    const pull = await adb(['-s', input.deviceId, 'pull', remotePath, tempPath], { timeoutMs: 30_000 });
+    if (!pull.ok) {
+      removeTempArtifact(tempPath);
+      return jsonText(pull);
+    }
 
-  return jsonText(copyTempArtifact('screenshot', tempPath, input.outputPath));
+    return jsonText(copyTempArtifact('screenshot', tempPath, input.outputPath));
+  } finally {
+    await removeRemoteArtifact(input.deviceId, remotePath);
+  }
 }
 
 export async function handleDumpUiHierarchy(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
@@ -290,7 +337,7 @@ export async function handleDumpUiHierarchy(input: { deviceId: string; outputPat
     return jsonText(output);
   }
 
-  const remotePath = '/sdcard/window_dump.xml';
+  const remotePath = remoteArtifactPath('androidbuildmcp-window-dump', 'xml');
   const dump = await adb(['-s', input.deviceId, 'shell', 'uiautomator', 'dump', remotePath], {
     timeoutMs: 30_000,
     classificationOnFailure: 'UI_HIERARCHY_UNAVAILABLE'
@@ -299,33 +346,37 @@ export async function handleDumpUiHierarchy(input: { deviceId: string; outputPat
     return jsonText(dump);
   }
 
-  const cat = await adb(['-s', input.deviceId, 'shell', 'cat', remotePath], {
-    timeoutMs: 30_000,
-    classificationOnFailure: 'UI_HIERARCHY_UNAVAILABLE'
-  });
-  if (!cat.ok) {
-    return jsonText(cat);
-  }
-
-  let nodes: number;
   try {
-    nodes = parseUiHierarchy(cat.stdout).length;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return jsonText(
-      fail('UI_HIERARCHY_UNAVAILABLE', 'dump ui hierarchy', null, '', message, [
-        'Capture a fresh UI hierarchy.',
-        'Verify uiautomator dump returned valid UIAutomator XML.'
-      ])
-    );
-  }
+    const cat = await adb(['-s', input.deviceId, 'shell', 'cat', remotePath], {
+      timeoutMs: 30_000,
+      classificationOnFailure: 'UI_HIERARCHY_UNAVAILABLE'
+    });
+    if (!cat.ok) {
+      return jsonText(cat);
+    }
 
-  const write = writeTextArtifact('dump ui hierarchy', input.outputPath, cat.stdout);
-  if (!write.ok) {
-    return jsonText(write);
-  }
+    let nodes: number;
+    try {
+      nodes = parseUiHierarchy(cat.stdout).length;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return jsonText(
+        fail('UI_HIERARCHY_UNAVAILABLE', 'dump ui hierarchy', null, '', message, [
+          'Capture a fresh UI hierarchy.',
+          'Verify uiautomator dump returned valid UIAutomator XML.'
+        ])
+      );
+    }
 
-  return jsonText(ok({ path: input.outputPath, nodes }));
+    const write = writeTextArtifact('dump ui hierarchy', input.outputPath, cat.stdout);
+    if (!write.ok) {
+      return jsonText(write);
+    }
+
+    return jsonText(ok({ path: input.outputPath, nodes }));
+  } finally {
+    await removeRemoteArtifact(input.deviceId, remotePath);
+  }
 }
 
 function loadUiHierarchy(input: UiElementInput, command: string) {

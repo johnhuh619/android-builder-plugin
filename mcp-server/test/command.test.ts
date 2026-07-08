@@ -1,10 +1,11 @@
+import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
-import { prepareCommandInvocation, runCommand } from '../src/shared/command.js';
+import { prepareCommandInvocation, runCommand, terminateProcess } from '../src/shared/command.js';
 
 describe('runCommand', () => {
   it('captures stdout for successful commands', async () => {
@@ -152,6 +153,36 @@ describe('runCommand', () => {
       await expect(access(markerPath, constants.F_OK)).rejects.toThrow();
     } finally {
       await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to direct child termination when Windows taskkill fails', async () => {
+    if (process.platform !== 'win32') {
+      return;
+    }
+
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    const failingTaskkill = (() =>
+      spawn(process.execPath, ['-e', 'process.exit(1)'], {
+        stdio: 'ignore',
+        windowsHide: true
+      })) as Parameters<typeof terminateProcess>[1];
+
+    try {
+      const closed = new Promise<boolean>((resolve) => {
+        child.once('close', () => resolve(true));
+        setTimeout(() => resolve(false), 1500);
+      });
+
+      await terminateProcess(child, failingTaskkill);
+
+      expect(await closed).toBe(true);
+    } finally {
+      child.kill('SIGTERM');
     }
   });
 });

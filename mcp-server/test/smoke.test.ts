@@ -5,9 +5,15 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
 import {
+  handleAssembleDebug,
+  handleDetectProject,
   gradleTaskForModule,
   handleDumpUiHierarchy,
+  handleFindApk,
   handleFindUiElement,
+  handleGetAppModules,
+  handleListGradleTasks,
+  handleRunGradle,
   handleScreenshot,
   handleTapElement,
   jsonText
@@ -21,6 +27,36 @@ describe('MCP server bootstrap', () => {
   it('creates the androidbuildmcp server', () => {
     const server = createServer();
     expect(server).toBeDefined();
+  });
+
+  it('registers the Task 8 MCP tool set', () => {
+    const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
+
+    expect(Object.keys(server._registeredTools).sort()).toEqual(
+      [
+        'assemble_debug',
+        'capture_logcat',
+        'detect_project',
+        'dump_ui_hierarchy',
+        'find_apk',
+        'find_ui_element',
+        'get_app_modules',
+        'get_device_info',
+        'install_apk',
+        'launch_app',
+        'list_devices',
+        'list_gradle_tasks',
+        'press_key',
+        'run_gradle',
+        'run_instrumented_tests',
+        'run_unit_tests',
+        'screenshot',
+        'swipe',
+        'tap',
+        'tap_element',
+        'type_text'
+      ].sort()
+    );
   });
 
   it('serializes JSON text content', () => {
@@ -105,6 +141,25 @@ describe('MCP server bootstrap', () => {
 
     expect(result.ok).toBe(false);
     expect(result.classification).toBe('UI_HIERARCHY_UNAVAILABLE');
+  });
+
+  it('returns JSON failures instead of throwing when project cwd is unavailable', async () => {
+    const missingCwd = resolve(tmpdir(), `missing-androidbuildmcp-${process.pid}-${Date.now()}`);
+    const calls = [
+      () => handleDetectProject({ cwd: missingCwd }),
+      () => handleListGradleTasks({ cwd: missingCwd }),
+      () => handleGetAppModules({ cwd: missingCwd }),
+      () => handleRunGradle({ cwd: missingCwd, args: ['tasks'] }),
+      () => handleAssembleDebug({ cwd: missingCwd }),
+      () => handleFindApk({ cwd: missingCwd })
+    ];
+
+    for (const call of calls) {
+      const result = parseJsonText(await call());
+
+      expect(result.ok).toBe(false);
+      expect(result.classification).toBe('GRADLE_NOT_FOUND');
+    }
   });
 
   it('refuses to overwrite screenshot artifact output files before running adb', async () => {

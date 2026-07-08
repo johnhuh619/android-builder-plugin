@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { fail, maskSecrets, type ErrorClassification, type Failure, ok } from './result.js';
 
 export interface CommandOptions {
@@ -22,6 +22,8 @@ export type CommandResult = CommandSuccess | Failure;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 512_000;
 const TIMEOUT_CLOSE_FALLBACK_MS = 1_000;
+
+type SpawnProcess = (file: string, args: string[], options: SpawnOptions) => ChildProcess;
 
 interface CommandInvocation {
   file: string;
@@ -105,14 +107,32 @@ function appendBounded(current: string, chunk: Buffer, maxOutputBytes: number): 
   return Buffer.byteLength(output, 'utf8') <= maxOutputBytes ? output : '';
 }
 
-function terminateProcess(child: ChildProcess): Promise<void> {
+function isProcessClosed(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForProcessClose(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (isProcessClosed(child)) {
+    return Promise.resolve();
+  }
+
+  return new Promise((resolve) => {
+    const timeout = setTimeout(resolve, timeoutMs);
+    child.once('close', () => {
+      clearTimeout(timeout);
+      resolve();
+    });
+  });
+}
+
+export function terminateProcess(child: ChildProcess, spawnProcess: SpawnProcess = spawn): Promise<void> {
   if (process.platform === 'win32' && child.pid) {
     let killer: ChildProcess;
 
     try {
       // Targets the foreground process tree created by launchers such as gradlew.bat.
       // Intentionally detached background processes are outside this runner's boundary.
-      killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
+      killer = spawnProcess('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
         shell: false,
         stdio: 'ignore',
         windowsHide: true
@@ -126,24 +146,31 @@ function terminateProcess(child: ChildProcess): Promise<void> {
       let settled = false;
       const timeout = setTimeout(() => {
         killer.kill('SIGTERM');
-        finish();
+        finish(true);
       }, TIMEOUT_CLOSE_FALLBACK_MS);
 
-      const finish = (): void => {
+      const finish = (useDirectChildKill = false): void => {
         if (settled) {
           return;
         }
 
         settled = true;
         clearTimeout(timeout);
+        if (useDirectChildKill) {
+          child.kill('SIGTERM');
+          void waitForProcessClose(child, TIMEOUT_CLOSE_FALLBACK_MS).finally(resolve);
+          return;
+        }
+
         resolve();
       };
 
       killer.once('error', () => {
-        child.kill('SIGTERM');
-        finish();
+        finish(true);
       });
-      killer.once('close', finish);
+      killer.once('close', (code) => {
+        finish(code !== 0);
+      });
     });
   }
 
