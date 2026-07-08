@@ -36,6 +36,21 @@ export function jsonText(payload: unknown): JsonTextContent {
   };
 }
 
+export function gradleTaskForModule(module: string | undefined, task: string): string {
+  const normalizedModule = module?.trim();
+
+  if (!normalizedModule || normalizedModule === ':') {
+    return task;
+  }
+
+  const projectPath = normalizedModule
+    .split(/[:/\\]+/)
+    .filter((part) => part.length > 0)
+    .join(':');
+
+  return projectPath ? `:${projectPath}:${task}` : task;
+}
+
 export async function handleDetectProject(input: ProjectInput): Promise<JsonTextContent> {
   return jsonText(ok({ project: detectProject(input.cwd) }));
 }
@@ -84,7 +99,7 @@ export async function handleAssembleDebug(input: ModuleInput): Promise<JsonTextC
   }
 
   return jsonText(
-    await runCommand(project.gradleExecutable, [`:${module}:assembleDebug`], {
+    await runCommand(project.gradleExecutable, [gradleTaskForModule(module, 'assembleDebug')], {
       cwd: project.gradleRoot,
       timeoutMs: 240_000,
       classificationOnFailure: 'GRADLE_BUILD_FAILED'
@@ -137,7 +152,12 @@ export async function handleGetDeviceInfo(input: { deviceId: string }): Promise<
 }
 
 export async function handleInstallApk(input: { deviceId: string; apkPath: string }): Promise<JsonTextContent> {
-  return jsonText(await adb(['-s', input.deviceId, 'install', '-r', input.apkPath], { timeoutMs: 120_000 }));
+  return jsonText(
+    await adb(['-s', input.deviceId, 'install', '-r', input.apkPath], {
+      timeoutMs: 120_000,
+      classificationOnFailure: 'ADB_INSTALL_FAILED'
+    })
+  );
 }
 
 export async function handleLaunchApp(input: {
@@ -219,9 +239,26 @@ export async function handleDumpUiHierarchy(input: { deviceId: string; outputPat
   return jsonText(ok({ path: input.outputPath, nodes: parseUiHierarchy(cat.stdout).length }));
 }
 
+function loadUiHierarchy(input: UiElementInput, command: string) {
+  try {
+    return ok({ nodes: parseUiHierarchy(readFileSync(input.hierarchyPath, 'utf8')) });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    return fail('UI_HIERARCHY_UNAVAILABLE', command, null, '', message, [
+      'Capture a fresh UI hierarchy.',
+      'Verify the hierarchy artifact path exists and contains valid UIAutomator XML.'
+    ]);
+  }
+}
+
 export async function handleFindUiElement(input: UiElementInput): Promise<JsonTextContent> {
-  const xml = readFileSync(input.hierarchyPath, 'utf8');
-  const element = findParsedUiElement(parseUiHierarchy(xml), input);
+  const hierarchy = loadUiHierarchy(input, 'find ui element');
+  if (!hierarchy.ok) {
+    return jsonText(hierarchy);
+  }
+
+  const element = findParsedUiElement(hierarchy.nodes, input);
 
   if (!element) {
     return jsonText(
@@ -242,8 +279,12 @@ export async function handleTap(input: { deviceId: string; x: number; y: number 
 }
 
 export async function handleTapElement(input: UiElementInput & { deviceId: string }): Promise<JsonTextContent> {
-  const xml = readFileSync(input.hierarchyPath, 'utf8');
-  const element = findParsedUiElement(parseUiHierarchy(xml), input);
+  const hierarchy = loadUiHierarchy(input, 'tap element');
+  if (!hierarchy.ok) {
+    return jsonText(hierarchy);
+  }
+
+  const element = findParsedUiElement(hierarchy.nodes, input);
 
   if (!element) {
     return jsonText(fail('UI_ELEMENT_NOT_FOUND', 'tap element', null, '', 'Element was not found'));

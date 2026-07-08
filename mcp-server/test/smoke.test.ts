@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
-import { jsonText } from '../src/tools/handlers.js';
+import { gradleTaskForModule, handleFindUiElement, handleTapElement, jsonText } from '../src/tools/handlers.js';
+
+function parseJsonText(result: ReturnType<typeof jsonText>) {
+  return JSON.parse(result.content[0].text) as Record<string, unknown>;
+}
 
 describe('MCP server bootstrap', () => {
   it('creates the androidbuildmcp server', () => {
@@ -41,5 +45,40 @@ describe('MCP server bootstrap', () => {
     const metaUrl = pathToFileURL(entrypointPath.toUpperCase()).href;
 
     expect(isCliEntrypoint(metaUrl, entrypointPath.toLowerCase(), 'win32')).toBe(true);
+  });
+
+  it('formats Gradle task paths for root and nested modules', () => {
+    expect(gradleTaskForModule(undefined, 'assembleDebug')).toBe('assembleDebug');
+    expect(gradleTaskForModule(':', 'assembleDebug')).toBe('assembleDebug');
+    expect(gradleTaskForModule('app', 'assembleDebug')).toBe(':app:assembleDebug');
+    expect(gradleTaskForModule('feature/chat', 'testDebugUnitTest')).toBe(':feature:chat:testDebugUnitTest');
+    expect(gradleTaskForModule(':feature:chat', 'connectedDebugAndroidTest')).toBe(
+      ':feature:chat:connectedDebugAndroidTest'
+    );
+  });
+
+  it('returns JSON failure when find_ui_element hierarchy path is unavailable', async () => {
+    const result = parseJsonText(
+      await handleFindUiElement({
+        hierarchyPath: resolve('missing-hierarchy.xml'),
+        text: 'Login'
+      })
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('UI_HIERARCHY_UNAVAILABLE');
+  });
+
+  it('returns JSON failure when tap_element hierarchy path is unavailable', async () => {
+    const result = parseJsonText(
+      await handleTapElement({
+        deviceId: 'emulator-5554',
+        hierarchyPath: resolve('missing-hierarchy.xml'),
+        text: 'Login'
+      })
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.classification).toBe('UI_HIERARCHY_UNAVAILABLE');
   });
 });

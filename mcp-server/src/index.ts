@@ -5,6 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import {
+  gradleTaskForModule,
   handleAssembleDebug,
   handleCaptureLogcat,
   handleDetectProject,
@@ -86,7 +87,7 @@ export function createServer(): McpServer {
     (input) =>
       handleRunGradle({
         cwd: input.cwd,
-        args: input.module ? [`:${input.module}:testDebugUnitTest`] : ['testDebugUnitTest']
+        args: [gradleTaskForModule(input.module, 'testDebugUnitTest')]
       })
   );
 
@@ -99,7 +100,7 @@ export function createServer(): McpServer {
     (input) =>
       handleRunGradle({
         cwd: input.cwd,
-        args: input.module ? [`:${input.module}:connectedDebugAndroidTest`] : ['connectedDebugAndroidTest']
+        args: [gradleTaskForModule(input.module, 'connectedDebugAndroidTest')]
       })
   );
 
