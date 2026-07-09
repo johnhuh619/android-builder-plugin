@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 import { URL } from 'node:url';
 import { adb, resolveAdbExecutable } from '../android/adb.js';
 import { mapBrowserPointToDevice, parseWmSize, type BrowserPoint } from '../android/display.js';
@@ -24,10 +25,27 @@ export interface BrowserMirrorSessionInfo {
 }
 
 interface BrowserMirrorSession extends BrowserMirrorSessionInfo {
+  state: 'running';
+  requestedPort: number;
+  sockets: Set<Socket>;
   server: Server;
 }
 
-const sessions = new Map<string, BrowserMirrorSession>();
+interface StartingBrowserMirrorSession {
+  sessionId: string;
+  deviceId: string;
+  host: string;
+  requestedPort: number;
+  frameIntervalMs: number;
+  startedAt: string;
+  state: 'starting';
+  sockets: Set<Socket>;
+  server: Server;
+}
+
+type ManagedBrowserMirrorSession = BrowserMirrorSession | StartingBrowserMirrorSession;
+
+const sessions = new Map<string, ManagedBrowserMirrorSession>();
 
 export function buildMirrorHtml(input: { sessionId: string; frameIntervalMs: number }): string {
   return `<!doctype html>
@@ -99,13 +117,67 @@ async function getDeviceDisplaySize(deviceId: string): Promise<{ width: number; 
   return parseWmSize(result.stdout);
 }
 
+function readFiniteNumber(value: unknown, fieldName: keyof Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'>): number | Failure {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fail('COMMAND_FAILED', 'browser mirror tap', null, '', `Malformed tap payload: ${fieldName} must be a finite number.`);
+  }
+
+  return value;
+}
+
+function parseTapBody(body: unknown): Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'> | Failure {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return fail('COMMAND_FAILED', 'browser mirror tap', null, '', 'Malformed tap payload: expected a JSON object.');
+  }
+
+  const point: Partial<Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'>> = {};
+  for (const fieldName of [
+    'clientX',
+    'clientY',
+    'elementLeft',
+    'elementTop',
+    'elementWidth',
+    'elementHeight'
+  ] as const) {
+    const parsed = readFiniteNumber((body as Record<string, unknown>)[fieldName], fieldName);
+    if (typeof parsed !== 'number') {
+      return parsed;
+    }
+
+    point[fieldName] = parsed;
+  }
+
+  if ((point.elementWidth ?? 0) <= 0 || (point.elementHeight ?? 0) <= 0) {
+    return fail('COMMAND_FAILED', 'browser mirror tap', null, '', 'Malformed tap payload: elementWidth and elementHeight must be greater than zero.');
+  }
+
+  return point as Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'>;
+}
+
 async function handleTapRequest(deviceId: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const body = (await readRequestJson(request)) as Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'>;
+  let body: unknown;
+  try {
+    body = await readRequestJson(request);
+  } catch {
+    sendJson(response, 400, fail('COMMAND_FAILED', 'browser mirror tap', null, '', 'Malformed tap payload: invalid JSON body.'));
+    return;
+  }
+
+  const parsedBody = parseTapBody(body);
+  if ('ok' in parsedBody && parsedBody.ok === false) {
+    sendJson(response, 400, parsedBody);
+    return;
+  }
+
   const display = await getDeviceDisplaySize(deviceId);
-  const point = mapBrowserPointToDevice({ ...body, deviceWidth: display.width, deviceHeight: display.height });
+  const point = mapBrowserPointToDevice({ ...parsedBody, deviceWidth: display.width, deviceHeight: display.height });
   const tap = await adb(['-s', deviceId, 'shell', 'input', 'tap', String(point.x), String(point.y)], { timeoutMs: 15_000 });
 
   sendJson(response, tap.ok ? 200 : 500, tap.ok ? ok({ point }) : tap);
+}
+
+function isRunningSession(session: ManagedBrowserMirrorSession): session is BrowserMirrorSession {
+  return session.state === 'running';
 }
 
 async function routeRequest(session: BrowserMirrorSession, request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -139,6 +211,33 @@ async function routeRequest(session: BrowserMirrorSession, request: IncomingMess
 
 export type StartBrowserMirrorResult = (BrowserMirrorSessionInfo & { ok: true }) | Failure;
 
+function trackSocket(sessionId: string, socket: Socket): void {
+  const session = sessions.get(sessionId);
+  if (!session) {
+    socket.destroy();
+    return;
+  }
+
+  session.sockets.add(socket);
+  socket.once('close', () => {
+    session.sockets.delete(socket);
+  });
+}
+
+async function closeSession(session: ManagedBrowserMirrorSession): Promise<void> {
+  sessions.delete(session.sessionId);
+  session.server.closeIdleConnections?.();
+  session.server.closeAllConnections?.();
+
+  for (const socket of session.sockets) {
+    socket.destroy();
+  }
+
+  await new Promise<void>((resolve) => {
+    session.server.close(() => resolve());
+  });
+}
+
 export async function startBrowserMirror(input: StartBrowserMirrorInput): Promise<StartBrowserMirrorResult> {
   if (sessions.has(input.sessionId)) {
     return fail('COMMAND_FAILED', 'start browser mirror', null, '', `Mirror session ${input.sessionId} already exists.`, [
@@ -149,11 +248,13 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
   const host = input.host ?? '127.0.0.1';
   const requestedPort = input.port ?? 0;
   const frameIntervalMs = Math.min(Math.max(input.frameIntervalMs ?? 750, 250), 5_000);
+  const startedAt = new Date().toISOString();
+  const sockets = new Set<Socket>();
 
   return await new Promise<StartBrowserMirrorResult>((resolve) => {
     const server = createServer((request, response) => {
       const session = sessions.get(input.sessionId);
-      if (!session) {
+      if (!session || !isRunningSession(session)) {
         sendJson(response, 410, fail('COMMAND_FAILED', 'browser mirror', null, '', 'Mirror session is closed.'));
         return;
       }
@@ -163,8 +264,25 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
         sendJson(response, 500, fail('COMMAND_FAILED', 'browser mirror', null, '', message));
       });
     });
+    server.on('connection', (socket) => {
+      trackSocket(input.sessionId, socket);
+    });
+
+    const reservation: StartingBrowserMirrorSession = {
+      sessionId: input.sessionId,
+      deviceId: input.deviceId,
+      host,
+      requestedPort,
+      frameIntervalMs,
+      startedAt,
+      state: 'starting',
+      sockets,
+      server
+    };
+    sessions.set(input.sessionId, reservation);
 
     server.once('error', (error) => {
+      sessions.delete(input.sessionId);
       resolve(fail('COMMAND_FAILED', 'start browser mirror', null, '', error.message));
     });
 
@@ -173,13 +291,16 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
       const port = typeof address === 'object' && address ? address.port : requestedPort;
       const url = `http://${host}:${port}/`;
       const session: BrowserMirrorSession = {
+        state: 'running',
         sessionId: input.sessionId,
         deviceId: input.deviceId,
         host,
+        requestedPort,
         port,
         url,
         frameIntervalMs,
-        startedAt: new Date().toISOString(),
+        startedAt,
+        sockets,
         server
       };
       sessions.set(input.sessionId, session);
@@ -200,11 +321,11 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
 
 export function getBrowserMirrorStatus(sessionId: string): { ok: true; session: BrowserMirrorSessionInfo } | Failure {
   const session = sessions.get(sessionId);
-  if (!session) {
+  if (!session || !isRunningSession(session)) {
     return fail('COMMAND_FAILED', 'get browser mirror status', null, '', `Mirror session ${sessionId} does not exist.`);
   }
 
-  const { server: _server, ...info } = session;
+  const { server: _server, sockets: _sockets, state: _state, requestedPort: _requestedPort, ...info } = session;
   return ok({ session: info });
 }
 
@@ -214,11 +335,10 @@ export async function stopBrowserMirror(sessionId: string): Promise<{ ok: true; 
     return fail('COMMAND_FAILED', 'stop browser mirror', null, '', `Mirror session ${sessionId} does not exist.`);
   }
 
-  sessions.delete(sessionId);
-  await new Promise<void>((resolve) => session.server.close(() => resolve()));
+  await closeSession(session);
   return ok({ sessionId, stopped: true });
 }
 
 export async function resetBrowserMirrorSessionsForTests(): Promise<void> {
-  await Promise.all([...sessions.keys()].map((sessionId) => stopBrowserMirror(sessionId)));
+  await Promise.all([...sessions.values()].map((session) => closeSession(session)));
 }
