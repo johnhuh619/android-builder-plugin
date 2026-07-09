@@ -41,11 +41,22 @@ interface StartingBrowserMirrorSession {
   state: 'starting';
   sockets: Set<Socket>;
   server: Server;
+  settleStart: (result: StartBrowserMirrorResult) => void;
 }
 
 type ManagedBrowserMirrorSession = BrowserMirrorSession | StartingBrowserMirrorSession;
 
 const sessions = new Map<string, ManagedBrowserMirrorSession>();
+
+function buildStartInterruptedFailure(sessionId: string): Failure {
+  return fail(
+    'COMMAND_FAILED',
+    'start browser mirror',
+    null,
+    '',
+    `Mirror session ${sessionId} was stopped before startup completed.`
+  );
+}
 
 export function buildMirrorHtml(input: { sessionId: string; frameIntervalMs: number }): string {
   return `<!doctype html>
@@ -226,6 +237,10 @@ function trackSocket(sessionId: string, socket: Socket): void {
 
 async function closeSession(session: ManagedBrowserMirrorSession): Promise<void> {
   sessions.delete(session.sessionId);
+  if (session.state === 'starting') {
+    session.settleStart(buildStartInterruptedFailure(session.sessionId));
+  }
+
   session.server.closeIdleConnections?.();
   session.server.closeAllConnections?.();
 
@@ -252,6 +267,16 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
   const sockets = new Set<Socket>();
 
   return await new Promise<StartBrowserMirrorResult>((resolve) => {
+    let startSettled = false;
+    const settleStart = (result: StartBrowserMirrorResult): void => {
+      if (startSettled) {
+        return;
+      }
+
+      startSettled = true;
+      resolve(result);
+    };
+
     const server = createServer((request, response) => {
       const session = sessions.get(input.sessionId);
       if (!session || !isRunningSession(session)) {
@@ -277,16 +302,25 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
       startedAt,
       state: 'starting',
       sockets,
-      server
+      server,
+      settleStart
     };
     sessions.set(input.sessionId, reservation);
 
     server.once('error', (error) => {
-      sessions.delete(input.sessionId);
-      resolve(fail('COMMAND_FAILED', 'start browser mirror', null, '', error.message));
+      if (sessions.get(input.sessionId) === reservation) {
+        sessions.delete(input.sessionId);
+      }
+
+      settleStart(fail('COMMAND_FAILED', 'start browser mirror', null, '', error.message));
     });
 
     server.listen(requestedPort, host, () => {
+      if (sessions.get(input.sessionId) !== reservation) {
+        settleStart(buildStartInterruptedFailure(input.sessionId));
+        return;
+      }
+
       const address = server.address();
       const port = typeof address === 'object' && address ? address.port : requestedPort;
       const url = `http://${host}:${port}/`;
@@ -304,7 +338,7 @@ export async function startBrowserMirror(input: StartBrowserMirrorInput): Promis
         server
       };
       sessions.set(input.sessionId, session);
-      resolve(
+      settleStart(
         ok({
           sessionId: session.sessionId,
           deviceId: session.deviceId,

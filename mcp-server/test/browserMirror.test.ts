@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { Server } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mockAdb, mockResolveAdbExecutable, mockCaptureScreencapPng } = vi.hoisted(() => ({
@@ -179,5 +180,36 @@ describe('browser mirror sessions', () => {
 
     expect(stopResult).not.toBe('timeout');
     await expect(frameRequest).resolves.toBeInstanceOf(Error);
+  });
+
+  it('settles a starting session when stop races startup', async () => {
+    const listenSpy = vi.spyOn(Server.prototype as Server, 'listen').mockImplementation(function (
+      this: Server
+    ) {
+      return this;
+    });
+
+    try {
+      const startPromise = startBrowserMirror({
+        sessionId: 'startup-race',
+        deviceId: 'emulator-5554',
+        host: '127.0.0.1',
+        port: 0,
+        frameIntervalMs: 1_000
+      });
+
+      const stopped = await stopBrowserMirror('startup-race');
+      expect(stopped.ok).toBe(true);
+
+      const startResult = await Promise.race([startPromise, delay(200, 'timeout' as const)]);
+      expect(startResult).not.toBe('timeout');
+      expect(startResult).toMatchObject({
+        ok: false,
+        classification: 'COMMAND_FAILED',
+        stderrTail: expect.stringContaining('stopped')
+      });
+    } finally {
+      listenSpy.mockRestore();
+    }
   });
 });

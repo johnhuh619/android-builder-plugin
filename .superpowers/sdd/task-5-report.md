@@ -34,3 +34,12 @@
 ## Review Verification
 - Command: `npm --prefix mcp-server test -- browserMirror.test.ts`
 - Result: passed (`1` file, `7` tests)
+
+## Remaining Review Fix
+- Fixed the `startBrowserMirror(...)` / `stopBrowserMirror(...)` race for reserved `starting` sessions by giving startup a single-settle path and returning a structured `COMMAND_FAILED` result when stop/reset interrupts startup before `listen(...)` completes.
+- Kept the MCP-owned lifecycle contract intact by preserving duplicate-session reservation, preventing a stopped reservation from being promoted back to `running`, and leaving the prior socket cleanup behavior in place.
+- Added a focused device-free regression test that stubs `Server.prototype.listen(...)` so the session remains in `starting`, then verifies `stopBrowserMirror(...)` causes the in-flight `startBrowserMirror(...)` promise to settle instead of hanging indefinitely.
+
+## Remaining Review Verification
+- Command: `npm --prefix mcp-server test -- browserMirror.test.ts`
+- Result: passed (`1` file, `8` tests)
