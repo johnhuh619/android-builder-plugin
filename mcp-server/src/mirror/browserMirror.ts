@@ -165,6 +165,10 @@ function parseTapBody(body: unknown): Omit<BrowserPoint, 'deviceWidth' | 'device
   return point as Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'>;
 }
 
+function isTapBody(parsedBody: Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'> | Failure): parsedBody is Omit<BrowserPoint, 'deviceWidth' | 'deviceHeight'> {
+  return !('ok' in parsedBody);
+}
+
 async function handleTapRequest(deviceId: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
   let body: unknown;
   try {
@@ -175,7 +179,7 @@ async function handleTapRequest(deviceId: string, request: IncomingMessage, resp
   }
 
   const parsedBody = parseTapBody(body);
-  if ('ok' in parsedBody && parsedBody.ok === false) {
+  if (!isTapBody(parsedBody)) {
     sendJson(response, 400, parsedBody);
     return;
   }
