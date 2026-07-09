@@ -20,3 +20,11 @@
 
 ## Concerns
 - None.
+
+## Review Fix
+- Updated `mcp-server/src/android/screencap.ts` so the `COMMAND_TIMEOUT` path preserves buffered stderr instead of replacing it with the canned timeout string.
+- Added a focused timeout test in `mcp-server/test/screencap.test.ts` using an injected fake spawn and fake timers to verify the stderr tail survives timeout.
+
+## Verification
+- Command: `npm --prefix mcp-server test -- screencap.test.ts`
+- Result: `4 passed`

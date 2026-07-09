@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildScreencapArgs, captureScreencapPng, type BinarySpawnProcess } from '../src/android/screencap.js';
 
 function fakeSpawn(stdoutChunks: Buffer[], stderrChunks: Buffer[], closeCode: number): BinarySpawnProcess {
@@ -10,6 +10,21 @@ function fakeSpawn(stdoutChunks: Buffer[], stderrChunks: Buffer[], closeCode: nu
     child.stderr = Readable.from(stderrChunks);
     child.kill = () => true;
     queueMicrotask(() => child.emit('close', closeCode, null));
+    return child;
+  };
+}
+
+function timeoutSpawn(stderrChunks: Buffer[]): BinarySpawnProcess {
+  return () => {
+    const child = new EventEmitter() as ReturnType<BinarySpawnProcess>;
+    child.stdout = Readable.from([]);
+    child.stderr = Readable.from([]);
+    child.kill = () => true;
+    queueMicrotask(() => {
+      for (const chunk of stderrChunks) {
+        child.stderr.emit('data', chunk);
+      }
+    });
     return child;
   };
 }
@@ -35,6 +50,29 @@ describe('captureScreencapPng', () => {
     if (!result.ok) {
       expect(result.classification).toBe('COMMAND_FAILED');
       expect(result.stderrTail).toContain('device offline');
+    }
+  });
+
+  it('preserves stderr tail when adb times out', async () => {
+    vi.useFakeTimers();
+
+    try {
+      const resultPromise = captureScreencapPng(
+        'adb',
+        'emulator-5554',
+        timeoutSpawn([Buffer.from('screencap stalled after writing diagnostics')])
+      );
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      const result = await resultPromise;
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.classification).toBe('COMMAND_TIMEOUT');
+        expect(result.stderrTail).toContain('screencap stalled after writing diagnostics');
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

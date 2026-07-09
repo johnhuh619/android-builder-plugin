@@ -60,7 +60,8 @@ export async function captureScreencapPng(
 
     const timeout = setTimeout(() => {
       child.kill('SIGTERM');
-      settle(fail('COMMAND_TIMEOUT', command, null, '', 'Timed out capturing Android screencap.'));
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      settle(fail('COMMAND_TIMEOUT', command, null, '', stderr || 'Timed out capturing Android screencap.'));
     }, 30_000);
 
     child.stdout.on('data', (chunk: Buffer) => appendLimited(stdoutChunks, chunk, 8_000_000));
