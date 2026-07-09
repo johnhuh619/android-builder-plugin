@@ -12,6 +12,7 @@ import {
   handleDetectProject,
   handleDumpUiHierarchy,
   handleFindApk,
+  handleGetBrowserMirrorStatus,
   handleFindUiElement,
   handleGetAppModules,
   handleGetDeviceInfo,
@@ -22,7 +23,9 @@ import {
   handlePressKey,
   handleRunGradle,
   handleScreenshot,
+  handleStartBrowserMirror,
   handleStartLogcat,
+  handleStopBrowserMirror,
   handleStopLogcat,
   handleSwipe,
   handleTap,
@@ -187,6 +190,39 @@ export function createServer(): McpServer {
       inputSchema: { sessionId: z.string() }
     },
     handleStopLogcat
+  );
+
+  server.registerTool(
+    'start_browser_mirror',
+    {
+      description: 'Start a managed browser-visible Android mirror backed by adb screencap frames.',
+      inputSchema: {
+        sessionId: z.string(),
+        deviceId: z.string(),
+        host: z.string().optional(),
+        port: z.number().int().nonnegative().optional(),
+        frameIntervalMs: z.number().int().positive().optional()
+      }
+    },
+    handleStartBrowserMirror
+  );
+
+  server.registerTool(
+    'get_browser_mirror_status',
+    {
+      description: 'Return status for a managed browser mirror session.',
+      inputSchema: { sessionId: z.string() }
+    },
+    handleGetBrowserMirrorStatus
+  );
+
+  server.registerTool(
+    'stop_browser_mirror',
+    {
+      description: 'Stop a managed browser mirror session.',
+      inputSchema: { sessionId: z.string() }
+    },
+    handleStopBrowserMirror
   );
 
   server.registerTool(

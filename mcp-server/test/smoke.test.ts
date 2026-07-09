@@ -34,7 +34,7 @@ describe('MCP server bootstrap', () => {
     expect(server).toBeDefined();
   });
 
-  it('registers the Phase 1 MCP tool set', () => {
+  it('registers the Phase 2 MCP tool set', () => {
     const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
 
     expect(Object.keys(server._registeredTools).sort()).toEqual(
@@ -46,6 +46,7 @@ describe('MCP server bootstrap', () => {
         'dump_ui_hierarchy',
         'find_apk',
         'find_ui_element',
+        'get_browser_mirror_status',
         'get_app_modules',
         'get_device_info',
         'install_apk',
@@ -57,7 +58,9 @@ describe('MCP server bootstrap', () => {
         'run_instrumented_tests',
         'run_unit_tests',
         'screenshot',
+        'start_browser_mirror',
         'start_logcat',
+        'stop_browser_mirror',
         'stop_logcat',
         'swipe',
         'tap',

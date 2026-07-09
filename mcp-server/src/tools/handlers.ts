@@ -16,6 +16,7 @@ import { dirname } from 'node:path';
 import { adb, listDevices, parseAdbDevices, resolveAdbExecutable } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
+import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
 import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure } from '../shared/result.js';
@@ -567,6 +568,24 @@ export async function handleStopLogcat(input: { sessionId: string }): Promise<Js
       signal: closeResult.signal
     })
   );
+}
+
+export async function handleStartBrowserMirror(input: {
+  sessionId: string;
+  deviceId: string;
+  host?: string;
+  port?: number;
+  frameIntervalMs?: number;
+}): Promise<JsonTextContent> {
+  return jsonText(await startBrowserMirror(input));
+}
+
+export async function handleGetBrowserMirrorStatus(input: { sessionId: string }): Promise<JsonTextContent> {
+  return jsonText(getBrowserMirrorStatus(input.sessionId));
+}
+
+export async function handleStopBrowserMirror(input: { sessionId: string }): Promise<JsonTextContent> {
+  return jsonText(await stopBrowserMirror(input.sessionId));
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
