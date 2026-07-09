@@ -5,15 +5,16 @@ another, such as from Windows to a MacBook.
 
 ## Current State
 
-- Development branch: `phase1-debugger-core`
+- Development branch: `phase2-compose-browser-mirror`
 - Phase 1 status: implemented and statically verified
-- Live Android device or emulator smoke test: not yet run
+- Phase 2 status: implemented, statically verified, and live browser-mirror
+  smoke tested on an Android emulator
 - Required tracked source: committed to git
 - Ignored local output: `node_modules/`, `dist/`, `.serena/`, APKs, logs, traces,
   and local worktrees
 
-The next machine should continue from `phase1-debugger-core`, not from `main`,
-unless this branch has already been merged.
+The next machine should continue from `phase2-compose-browser-mirror`, not from
+`main`, unless this branch has already been merged.
 
 ## Upload From Current Machine
 
@@ -143,13 +144,22 @@ For the first Phase 2 mirror implementation, Android SDK platform-tools are requ
 ## Phase 2 Live Smoke Notes
 
 - Date: 2026-07-09
-- Host: macOS 26.5.1, dam-iui-MacBookPro.local
-- Device: not available in this Codex shell
-- Sample app: not run
-- Browser mirror URL returned: not run
-- Browser frame visible: not run
-- Click forwarding verified: not run
-- Screenshot artifact: not created
-- UI hierarchy artifact: not created
-- Static verification: `npm --prefix mcp-server test` passed with 10 files and 81 tests; `npm --prefix mcp-server run build` exited 0; plugin validation passed; `git diff --check` exited 0.
-- Notes: Live browser mirror smoke was not run because `adb` and `emulator` were not available on PATH in this Codex session. Static verification is the current Phase 2 evidence until Android SDK platform-tools and a device or emulator are available.
+- Host: macOS, Codex desktop shell
+- Device: `emulator-5554`, `sdk_gphone64_arm64`, Android 16 / API 36
+- AVD: `phase2_api36`
+- Sample app: Android Settings (`com.android.settings/.Settings`) used as a
+  safe visible target because this plugin repository is not an Android Gradle
+  app project
+- Browser mirror URL returned: `http://127.0.0.1:55879/`
+- Browser frame visible: yes, `/frame.png` returned a valid PNG frame
+- Click forwarding verified: yes, browser center click mapped to device point
+  `(540, 1200)`
+- Screenshot artifact: `.superpowers/artifacts/2026-07-09T11-27-41-497Z-phase2-live-screenshot.png`
+- UI hierarchy artifact: `.superpowers/artifacts/2026-07-09T11-27-41-497Z-phase2-live-hierarchy.xml`
+- Static verification: `npm --prefix mcp-server test` passed with 10 files and
+  86 tests; `npm --prefix mcp-server run build` exited 0; plugin validation
+  passed; `git diff --check` exited 0.
+- Notes: Live browser mirror smoke started a managed mirror session, fetched
+  the mirror HTML, fetched a valid PNG frame, forwarded a tap through `/tap`,
+  captured screenshot and UIAutomator hierarchy artifacts, captured bounded
+  logcat with no crash summary, then stopped the mirror session.
