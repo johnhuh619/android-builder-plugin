@@ -151,4 +151,5 @@ For the first Phase 2 mirror implementation, Android SDK platform-tools are requ
 - Click forwarding verified: not run
 - Screenshot artifact: not created
 - UI hierarchy artifact: not created
-- Notes: Live browser mirror smoke was not run because `adb` and `emulator` were not available on PATH in this Codex session. Static verification should be used as the current Phase 2 evidence until Android SDK platform-tools and a device or emulator are available.
+- Static verification: `npm --prefix mcp-server test` passed with 10 files and 81 tests; `npm --prefix mcp-server run build` exited 0; plugin validation passed; `git diff --check` exited 0.
+- Notes: Live browser mirror smoke was not run because `adb` and `emulator` were not available on PATH in this Codex session. Static verification is the current Phase 2 evidence until Android SDK platform-tools and a device or emulator are available.
