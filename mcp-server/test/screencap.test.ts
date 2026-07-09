@@ -53,6 +53,18 @@ describe('captureScreencapPng', () => {
     }
   });
 
+  it('fails explicitly when PNG output exceeds the capture cap', async () => {
+    const overCapBytes = Buffer.alloc(8_000_001, 0xaa);
+
+    const result = await captureScreencapPng('adb', 'emulator-5554', fakeSpawn([overCapBytes], [], 0));
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.stderrTail).toContain('exceeded');
+    }
+  });
+
   it('preserves stderr tail when adb times out', async () => {
     vi.useFakeTimers();
 

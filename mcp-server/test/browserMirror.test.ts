@@ -40,6 +40,13 @@ describe('buildMirrorHtml', () => {
     expect(html).toContain('/tap');
     expect(html).toContain('demo');
   });
+
+  it('escapes the session id before rendering it into HTML', () => {
+    const html = buildMirrorHtml({ sessionId: '<script>alert(1)</script>', frameIntervalMs: 750 });
+
+    expect(html).not.toContain('<script>alert(1)</script>');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
 });
 
 describe('browser mirror sessions', () => {
@@ -141,6 +148,85 @@ describe('browser mirror sessions', () => {
     expect(mockAdb).not.toHaveBeenCalled();
   });
 
+  it('forwards valid tap payloads through display mapping to adb input tap', async () => {
+    mockAdb
+      .mockResolvedValueOnce({
+        ok: true,
+        command: 'adb -s emulator-5554 shell wm size',
+        exitCode: 0,
+        stdout: 'Physical size: 1080x2400\n',
+        stdoutTail: 'Physical size: 1080x2400\n',
+        stderrTail: ''
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        command: 'adb -s emulator-5554 shell input tap 540 1200',
+        exitCode: 0,
+        stdout: '',
+        stdoutTail: '',
+        stderrTail: ''
+      });
+
+    const started = await startBrowserMirror({
+      sessionId: 'tap-forwarding',
+      deviceId: 'emulator-5554',
+      host: '127.0.0.1',
+      port: 0,
+      frameIntervalMs: 1_000
+    });
+
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const response = await fetch(new URL('/tap', started.url), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        clientX: 150,
+        clientY: 240,
+        elementLeft: 50,
+        elementTop: 40,
+        elementWidth: 200,
+        elementHeight: 400
+      })
+    });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: true,
+      point: { x: 540, y: 1200 }
+    });
+    expect(mockAdb).toHaveBeenNthCalledWith(1, ['-s', 'emulator-5554', 'shell', 'wm', 'size'], { timeoutMs: 15_000 });
+    expect(mockAdb).toHaveBeenNthCalledWith(2, ['-s', 'emulator-5554', 'shell', 'input', 'tap', '540', '1200'], { timeoutMs: 15_000 });
+  });
+
+  it('rejects oversized tap bodies before dispatching adb commands', async () => {
+    const started = await startBrowserMirror({
+      sessionId: 'tap-too-large',
+      deviceId: 'emulator-5554',
+      host: '127.0.0.1',
+      port: 0,
+      frameIntervalMs: 1_000
+    });
+
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const response = await fetch(new URL('/tap', started.url), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'x'.repeat(65_537)
+    });
+
+    expect(response.status).toBe(413);
+    await expect(response.json()).resolves.toMatchObject({
+      ok: false,
+      classification: 'COMMAND_FAILED',
+      stderrTail: expect.stringContaining('too large')
+    });
+    expect(mockAdb).not.toHaveBeenCalled();
+  });
+
   it('stops sessions even when a frame request is still open', async () => {
     let notifyFrameRequestStarted: (() => void) | undefined;
     const frameRequestStarted = new Promise<void>((resolve) => {
@@ -210,6 +296,53 @@ describe('browser mirror sessions', () => {
       });
     } finally {
       listenSpy.mockRestore();
+    }
+  });
+
+  it('keeps a same-id reservation until stop finishes closing the server', async () => {
+    const started = await startBrowserMirror({
+      sessionId: 'closing-race',
+      deviceId: 'emulator-5554',
+      host: '127.0.0.1',
+      port: 0,
+      frameIntervalMs: 1_000
+    });
+
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    let releaseClose: (() => void) | undefined;
+    const closeSpy = vi.spyOn(Server.prototype as Server, 'close').mockImplementation(function (
+      this: Server,
+      callback?: (error?: Error) => void
+    ) {
+      releaseClose = () => {
+        callback?.();
+      };
+      return this;
+    });
+
+    try {
+      const stopPromise = stopBrowserMirror('closing-race');
+      await delay(0);
+
+      const restarted = await startBrowserMirror({
+        sessionId: 'closing-race',
+        deviceId: 'emulator-5556',
+        host: '127.0.0.1',
+        port: 0,
+        frameIntervalMs: 1_000
+      });
+
+      expect(restarted.ok).toBe(false);
+      if (!restarted.ok) {
+        expect(restarted.stderrTail).toContain('already exists');
+      }
+
+      releaseClose?.();
+      await expect(stopPromise).resolves.toMatchObject({ ok: true, sessionId: 'closing-race', stopped: true });
+    } finally {
+      closeSpy.mockRestore();
     }
   });
 });

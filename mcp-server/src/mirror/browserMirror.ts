@@ -44,7 +44,20 @@ interface StartingBrowserMirrorSession {
   settleStart: (result: StartBrowserMirrorResult) => void;
 }
 
-type ManagedBrowserMirrorSession = BrowserMirrorSession | StartingBrowserMirrorSession;
+interface ClosingBrowserMirrorSession {
+  sessionId: string;
+  deviceId: string;
+  host: string;
+  requestedPort: number;
+  frameIntervalMs: number;
+  startedAt: string;
+  state: 'closing';
+  sockets: Set<Socket>;
+  server: Server;
+  closePromise: Promise<void>;
+}
+
+type ManagedBrowserMirrorSession = BrowserMirrorSession | StartingBrowserMirrorSession | ClosingBrowserMirrorSession;
 
 const sessions = new Map<string, ManagedBrowserMirrorSession>();
 
@@ -58,13 +71,24 @@ function buildStartInterruptedFailure(sessionId: string): Failure {
   );
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
 export function buildMirrorHtml(input: { sessionId: string; frameIntervalMs: number }): string {
+  const safeSessionId = escapeHtml(input.sessionId);
+
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Android Mirror ${input.sessionId}</title>
+  <title>Android Mirror ${safeSessionId}</title>
   <style>
     html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; }
     main { display: grid; grid-template-rows: auto 1fr; height: 100%; }
@@ -74,7 +98,7 @@ export function buildMirrorHtml(input: { sessionId: string; frameIntervalMs: num
 </head>
 <body>
   <main>
-    <header>Android mirror: ${input.sessionId}</header>
+    <header>Android mirror: ${safeSessionId}</header>
     <img id="screen" alt="Android device screen">
   </main>
   <script>
@@ -110,10 +134,30 @@ function sendJson(response: ServerResponse, statusCode: number, payload: unknown
   response.end(JSON.stringify(payload, null, 2));
 }
 
+class RequestJsonError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly responseBody: Failure
+  ) {
+    super(responseBody.stderrTail);
+  }
+}
+
 async function readRequestJson(request: IncomingMessage): Promise<unknown> {
+  const maxBytes = 64 * 1024;
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.byteLength;
+    if (size > maxBytes) {
+      throw new RequestJsonError(
+        413,
+        fail('COMMAND_FAILED', 'browser mirror tap', null, '', `Malformed tap payload: request body is too large (max ${maxBytes} bytes).`)
+      );
+    }
+
+    chunks.push(buffer);
   }
 
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -173,7 +217,12 @@ async function handleTapRequest(deviceId: string, request: IncomingMessage, resp
   let body: unknown;
   try {
     body = await readRequestJson(request);
-  } catch {
+  } catch (error) {
+    if (error instanceof RequestJsonError) {
+      sendJson(response, error.statusCode, error.responseBody);
+      return;
+    }
+
     sendJson(response, 400, fail('COMMAND_FAILED', 'browser mirror tap', null, '', 'Malformed tap payload: invalid JSON body.'));
     return;
   }
@@ -240,7 +289,29 @@ function trackSocket(sessionId: string, socket: Socket): void {
 }
 
 async function closeSession(session: ManagedBrowserMirrorSession): Promise<void> {
-  sessions.delete(session.sessionId);
+  if (session.state === 'closing') {
+    await session.closePromise;
+    return;
+  }
+
+  let resolveClose!: () => void;
+  const closePromise = new Promise<void>((resolve) => {
+    resolveClose = resolve;
+  });
+  const closingSession: ClosingBrowserMirrorSession = {
+    sessionId: session.sessionId,
+    deviceId: session.deviceId,
+    host: session.host,
+    requestedPort: session.requestedPort,
+    frameIntervalMs: session.frameIntervalMs,
+    startedAt: session.startedAt,
+    state: 'closing',
+    sockets: session.sockets,
+    server: session.server,
+    closePromise
+  };
+  sessions.set(session.sessionId, closingSession);
+
   if (session.state === 'starting') {
     session.settleStart(buildStartInterruptedFailure(session.sessionId));
   }
@@ -255,6 +326,12 @@ async function closeSession(session: ManagedBrowserMirrorSession): Promise<void>
   await new Promise<void>((resolve) => {
     session.server.close(() => resolve());
   });
+
+  if (sessions.get(session.sessionId) === closingSession) {
+    sessions.delete(session.sessionId);
+  }
+
+  resolveClose();
 }
 
 export async function startBrowserMirror(input: StartBrowserMirrorInput): Promise<StartBrowserMirrorResult> {
