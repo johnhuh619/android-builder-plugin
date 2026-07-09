@@ -8,6 +8,18 @@
 
 **Tech Stack:** Codex plugin skills, Node.js 20+, TypeScript, Vitest, MCP TypeScript SDK, Android SDK platform-tools/ADB, browser-served HTML/JavaScript, Jetpack Compose semantics guidance.
 
+## Global Constraints
+
+- Approved design spec: `docs/superpowers/specs/2026-07-09-build-android-apps-phase2-design.md`.
+- Keep the Phase 1 Gradle, ADB, logcat, screenshot, and UIAutomator tools intact.
+- Use ADB `exec-out screencap -p` as the first browser mirror frame provider.
+- Keep browser mirror sessions explicit and MCP-owned through start/status/stop tools.
+- Do not add `scrcpy`, WebRTC, video encoding, or other high-FPS streaming dependencies in Phase 2.
+- Do not implement Perfetto, Macrobenchmark, Baseline Profile, LeakCanary heap analysis, release signing automation, React Native, Flutter, Kotlin Multiplatform, npm publishing, or plugin distribution packaging in Phase 2.
+- Preserve the existing Node.js 20+, TypeScript, Vitest, MCP TypeScript SDK, and Android SDK platform-tools/ADB stack.
+- Return structured JSON through the existing result helpers for expected failures.
+- Static tests must not require a connected Android device or emulator.
+
 ---
 
 ## Scope
