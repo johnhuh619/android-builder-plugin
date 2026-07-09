@@ -109,7 +109,8 @@ Required capabilities:
 
 - Provide Compose state, Navigation, effects, previews, theming, list, form, and accessibility guidance.
 - Include Compose semantics guidance for UI automation and accessibility.
-- Evaluate `scrcpy`, WebRTC, or another browser-visible mirroring strategy.
+- Implement a managed browser-visible mirror using ADB screencap frames served by the MCP server.
+- Keep the mirror provider boundary small enough to replace the frame source with `scrcpy`, WebRTC, or another provider in a later phase.
 - Add screenshot-based QA workflows.
 
 ### Phase 3: Performance + Memory
@@ -435,3 +436,4 @@ Phase 1 is complete only when all items are true:
 - 2026-07-07: Chose Phase 1 UI hierarchy automation, but not browser mirroring.
 - 2026-07-07: Clarified that UIAutomator XML parsing is an external automation format, not an assumption that apps use XML layouts.
 - 2026-07-07: Chose two design docs: checklist-style design for AI agents and rationale-style explanation for human developers.
+- 2026-07-09: Chose ADB screencap over `scrcpy` as the first browser mirror provider because it is browser-native, dependency-light, and easier to manage as an MCP-owned session. The tool contract stays provider-neutral for a future higher-FPS implementation.

@@ -126,3 +126,16 @@ Before starting Phase 2 on the new machine, confirm:
 - At least one emulator or physical device is reachable through ADB
 - The Phase 1 live smoke test has either passed or has a written failure note
 
+## Phase 2 Continuation
+
+When continuing Phase 2 on a Mac, work from a dedicated branch:
+
+```bash
+cd ~/plugins/build-android-apps
+git fetch origin
+git checkout phase1-debugger-core
+git pull --ff-only
+git checkout -b phase2-compose-browser-mirror
+```
+
+For the first Phase 2 mirror implementation, Android SDK platform-tools are required. `scrcpy` is useful for comparison, but the planned browser mirror uses ADB screencap frames served by the MCP server so it can work without an unmanaged native mirror window.

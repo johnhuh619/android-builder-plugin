@@ -62,3 +62,24 @@ Run a live Android smoke test only when Android SDK and a device or emulator are
 7. Launch with `launch_app`.
 8. Capture `capture_logcat`, `screenshot`, and `dump_ui_hierarchy`.
 9. Find and tap one visible UI element with `find_ui_element` and `tap_element`.
+
+## Phase 2 Verification
+
+Run static verification:
+
+```bash
+npm --prefix mcp-server test
+npm --prefix mcp-server run build
+python ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py "$PWD"
+```
+
+Run a live browser mirror smoke test when Android SDK and a device or emulator are available:
+
+1. Confirm `adb devices -l` lists the target device.
+2. Launch a debuggable Android app.
+3. Start `start_browser_mirror` with a unique `sessionId`.
+4. Open the returned local URL.
+5. Confirm the browser shows the Android screen.
+6. Click one visible safe UI target in the browser.
+7. Capture `screenshot` and `dump_ui_hierarchy` for durable evidence.
+8. Stop the session with `stop_browser_mirror`.

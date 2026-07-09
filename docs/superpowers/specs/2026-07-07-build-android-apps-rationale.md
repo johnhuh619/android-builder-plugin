@@ -237,3 +237,19 @@ The plugin uses UIAutomator/Accessibility hierarchy for black-box UI automation.
 ### 2026-07-07: Two documentation tracks
 
 Maintain both an AI checklist design and a human rationale document. Update both when design decisions change.
+
+## 15. Why Phase 2 Starts With ADB Screenshot Mirroring
+
+The browser mirror needs to be visible inside Codex and managed by the plugin. `scrcpy` is excellent for high-quality local mirroring, but its default behavior opens a native window outside the browser. WebRTC can provide a richer browser stream, but it adds signaling, encoding, and more moving parts than Phase 2 needs.
+
+The first Phase 2 implementation therefore uses ADB `exec-out screencap -p` frames served by a small HTTP server inside the MCP process. The browser polls `/frame.png`, and click events are mapped back to device coordinates through ADB input taps.
+
+This is a deliberate first step:
+
+- It uses Android SDK platform-tools already required by Phase 1.
+- It keeps all long-running state inside explicit MCP sessions.
+- It gives Codex a browser URL it can open and inspect.
+- It supports visual debugging and simple click interaction.
+- It keeps a clear provider boundary so a higher-FPS provider can replace only the frame source later.
+
+The tradeoff is frame rate. This mirror is for inspection and app-flow debugging, not animation profiling or game capture.
