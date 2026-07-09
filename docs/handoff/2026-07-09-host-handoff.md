@@ -139,3 +139,16 @@ git checkout -b phase2-compose-browser-mirror
 ```
 
 For the first Phase 2 mirror implementation, Android SDK platform-tools are required. `scrcpy` is useful for comparison, but the planned browser mirror uses ADB screencap frames served by the MCP server so it can work without an unmanaged native mirror window.
+
+## Phase 2 Live Smoke Notes
+
+- Date: 2026-07-09
+- Host: macOS 26.5.1, dam-iui-MacBookPro.local
+- Device: not available in this Codex shell
+- Sample app: not run
+- Browser mirror URL returned: not run
+- Browser frame visible: not run
+- Click forwarding verified: not run
+- Screenshot artifact: not created
+- UI hierarchy artifact: not created
+- Notes: Live browser mirror smoke was not run because `adb` and `emulator` were not available on PATH in this Codex session. Static verification should be used as the current Phase 2 evidence until Android SDK platform-tools and a device or emulator are available.
