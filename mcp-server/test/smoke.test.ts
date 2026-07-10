@@ -43,6 +43,7 @@ describe('MCP server bootstrap', () => {
         'assemble_debug',
         'capture_logcat',
         'clear_app_data',
+        'clear_session_defaults',
         'detect_project',
         'dump_ui_hierarchy',
         'find_apk',
@@ -50,6 +51,7 @@ describe('MCP server bootstrap', () => {
         'get_browser_mirror_status',
         'get_app_modules',
         'get_device_info',
+        'get_session_defaults',
         'install_apk',
         'launch_app',
         'list_devices',
@@ -59,6 +61,7 @@ describe('MCP server bootstrap', () => {
         'run_instrumented_tests',
         'run_unit_tests',
         'screenshot',
+        'set_session_defaults',
         'start_browser_mirror',
         'start_logcat',
         'stop_browser_mirror',
@@ -70,7 +73,7 @@ describe('MCP server bootstrap', () => {
         'uninstall_app'
       ].sort()
     );
-    expect(Object.keys(server._registeredTools)).toHaveLength(29);
+    expect(Object.keys(server._registeredTools)).toHaveLength(32);
   });
 
   it('serializes JSON text content', () => {

@@ -2,12 +2,18 @@ import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStd
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWriteStream, readFileSync, type WriteStream } from 'node:fs';
-import { adb, listDevices, parseAdbDevices, resolveAdbExecutable } from '../android/adb.js';
+import { adb, listDevices, parseAdbDevices, resolveAdbExecutable, type AdbDevice } from '../android/adb.js';
+import { listAvds } from '../android/avd.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
 import { runAndroidDoctor } from '../environment/androidDoctor.js';
 import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
+import {
+  createSessionDefaultsStore,
+  validateSessionDefaults,
+  type SessionDefaults
+} from '../session/defaults.js';
 import {
   prepareArtifactFile,
   promoteArtifact,
@@ -42,6 +48,7 @@ interface LogcatSession {
 }
 
 const logcatSessions = new Map<string, LogcatSession>();
+const sessionDefaults = createSessionDefaultsStore();
 
 interface ProjectInput {
   cwd: string;
@@ -333,6 +340,33 @@ export async function handleListDevices(): Promise<JsonTextContent> {
   }
 
   return jsonText(ok({ devices: parseAdbDevices(result.stdout) }));
+}
+
+async function listSessionDevices(): Promise<AdbDevice[]> {
+  const result = await listDevices();
+  return result.ok ? parseAdbDevices(result.stdout) : [];
+}
+
+export async function handleSetSessionDefaults(input: Partial<SessionDefaults>): Promise<JsonTextContent> {
+  const result = await validateSessionDefaults(input, {
+    detectProject,
+    listDevices: listSessionDevices,
+    listAvds
+  });
+
+  if (result.ok) {
+    sessionDefaults.replace(result.defaults);
+  }
+
+  return jsonText(result);
+}
+
+export async function handleGetSessionDefaults(): Promise<JsonTextContent> {
+  return jsonText(ok({ defaults: sessionDefaults.get() }));
+}
+
+export async function handleClearSessionDefaults(): Promise<JsonTextContent> {
+  return jsonText(ok({ defaults: sessionDefaults.clear() }));
 }
 
 export async function handleGetDeviceInfo(input: { deviceId: string }): Promise<JsonTextContent> {

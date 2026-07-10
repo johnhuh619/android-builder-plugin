@@ -9,6 +9,7 @@ import {
   handleAndroidDoctor,
   handleAssembleDebug,
   handleCaptureLogcat,
+  handleClearSessionDefaults,
   handleClearAppData,
   handleDetectProject,
   handleDumpUiHierarchy,
@@ -17,6 +18,7 @@ import {
   handleFindUiElement,
   handleGetAppModules,
   handleGetDeviceInfo,
+  handleGetSessionDefaults,
   handleInstallApk,
   handleLaunchApp,
   handleListDevices,
@@ -24,6 +26,7 @@ import {
   handlePressKey,
   handleRunGradle,
   handleScreenshot,
+  handleSetSessionDefaults,
   handleStartBrowserMirror,
   handleStartLogcat,
   handleStopBrowserMirror,
@@ -48,6 +51,41 @@ export function createServer(): McpServer {
       inputSchema: { sdkRoot: z.string().optional() }
     },
     handleAndroidDoctor
+  );
+
+  server.registerTool(
+    'set_session_defaults',
+    {
+      description: 'Store validated project, device, AVD, and artifact defaults for this MCP process.',
+      inputSchema: {
+        cwd: z.string().optional(),
+        module: z.string().optional(),
+        variant: z.string().optional(),
+        applicationId: z.string().optional(),
+        deviceId: z.string().optional(),
+        avdName: z.string().optional(),
+        outputDir: z.string().optional()
+      }
+    },
+    handleSetSessionDefaults
+  );
+
+  server.registerTool(
+    'get_session_defaults',
+    {
+      description: 'Return the session defaults for this MCP process.',
+      inputSchema: {}
+    },
+    handleGetSessionDefaults
+  );
+
+  server.registerTool(
+    'clear_session_defaults',
+    {
+      description: 'Clear session defaults without changing project or device data.',
+      inputSchema: {}
+    },
+    handleClearSessionDefaults
   );
 
   server.registerTool(
