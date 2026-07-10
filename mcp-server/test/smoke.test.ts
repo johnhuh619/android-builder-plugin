@@ -39,6 +39,7 @@ describe('MCP server bootstrap', () => {
 
     expect(Object.keys(server._registeredTools).sort()).toEqual(
       [
+        'android_doctor',
         'assemble_debug',
         'capture_logcat',
         'clear_app_data',
@@ -69,6 +70,7 @@ describe('MCP server bootstrap', () => {
         'uninstall_app'
       ].sort()
     );
+    expect(Object.keys(server._registeredTools)).toHaveLength(29);
   });
 
   it('serializes JSON text content', () => {

@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import {
   gradleTaskForModule,
+  handleAndroidDoctor,
   handleAssembleDebug,
   handleCaptureLogcat,
   handleClearAppData,
@@ -39,6 +40,15 @@ export function createServer(): McpServer {
     name: 'androidbuildmcp',
     version: '0.1.0'
   });
+
+  server.registerTool(
+    'android_doctor',
+    {
+      description: 'Diagnose the local Android toolchain without changing the environment.',
+      inputSchema: { sdkRoot: z.string().optional() }
+    },
+    handleAndroidDoctor
+  );
 
   server.registerTool(
     'detect_project',

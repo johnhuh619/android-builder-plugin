@@ -5,6 +5,7 @@ import { createWriteStream, readFileSync, type WriteStream } from 'node:fs';
 import { adb, listDevices, parseAdbDevices, resolveAdbExecutable } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
+import { runAndroidDoctor } from '../environment/androidDoctor.js';
 import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
 import {
@@ -67,6 +68,10 @@ export function jsonText(payload: unknown): JsonTextContent {
       }
     ]
   };
+}
+
+export async function handleAndroidDoctor(input: { sdkRoot?: string }): Promise<JsonTextContent> {
+  return jsonText(await runAndroidDoctor(input));
 }
 
 export function gradleTaskForModule(module: string | undefined, task: string): string {
