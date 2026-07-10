@@ -8,15 +8,18 @@ import { pathToFileURL } from 'node:url';
 import { createServer, isCliEntrypoint } from '../src/index.js';
 import {
   handleAssembleDebug,
+  handleClearSessionDefaults,
   handleDetectProject,
   gradleTaskForModule,
   handleDumpUiHierarchy,
   handleFindApk,
   handleFindUiElement,
   handleGetAppModules,
+  handleGetSessionDefaults,
   handleListGradleTasks,
   handleRunGradle,
   handleScreenshot,
+  handleSetSessionDefaults,
   handleStartLogcat,
   handleStopLogcat,
   handleTapElement,
@@ -85,6 +88,28 @@ describe('MCP server bootstrap', () => {
         }
       ]
     });
+  });
+
+  it('keeps prior session defaults when replacement validation fails', async () => {
+    await handleClearSessionDefaults();
+
+    try {
+      expect(parseJsonText(await handleSetSessionDefaults({ variant: 'release' }))).toMatchObject({
+        ok: true,
+        defaults: { variant: 'release' }
+      });
+
+      expect(parseJsonText(await handleSetSessionDefaults({ variant: ' ' }))).toMatchObject({
+        ok: false,
+        classification: 'SESSION_INVALID'
+      });
+      expect(parseJsonText(await handleGetSessionDefaults())).toEqual({
+        ok: true,
+        defaults: { variant: 'release' }
+      });
+    } finally {
+      await handleClearSessionDefaults();
+    }
   });
 
   it('detects CLI entrypoint from file URLs and local paths', () => {

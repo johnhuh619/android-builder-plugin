@@ -26,12 +26,33 @@ export interface SessionValidationDependencies {
   listAvds(): Promise<Success<{ avds: AvdInfo[] }> | Failure>;
 }
 
+const SESSION_STRING_FIELDS = [
+  'cwd',
+  'module',
+  'variant',
+  'applicationId',
+  'deviceId',
+  'avdName',
+  'outputDir'
+] as const satisfies readonly (keyof SessionDefaults)[];
+
 function definedFields(value: Partial<SessionDefaults>): Partial<SessionDefaults> {
   return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as Partial<SessionDefaults>;
 }
 
 function sessionFailure(message: string): Failure {
   return fail('SESSION_INVALID', 'set session defaults', null, '', message);
+}
+
+function blankStringFailure(input: Partial<SessionDefaults>): Failure | null {
+  for (const field of SESSION_STRING_FIELDS) {
+    const value = input[field];
+    if (value !== undefined && value.trim().length === 0) {
+      return sessionFailure(`${field} must not be blank.`);
+    }
+  }
+
+  return null;
 }
 
 export function createSessionDefaultsStore(): SessionDefaultsStore {
@@ -63,29 +84,34 @@ export async function validateSessionDefaults(
   input: Partial<SessionDefaults>,
   dependencies: SessionValidationDependencies
 ): Promise<Success<{ defaults: SessionDefaults }> | Failure> {
+  const blankFailure = blankStringFailure(input);
+  if (blankFailure) {
+    return blankFailure;
+  }
+
   const defaults = resolveSessionDefaults(null, input);
   let projectRoot: string | undefined;
 
-  if (input.cwd) {
+  if (input.cwd !== undefined) {
     try {
       const project = dependencies.detectProject(input.cwd);
       projectRoot = project.gradleRoot;
       defaults.cwd = projectRoot;
 
-      if (input.module && !project.appModules.some((module) => module.name === input.module)) {
+      if (input.module !== undefined && !project.appModules.some((module) => module.name === input.module)) {
         return sessionFailure(`Unknown Android app module: ${input.module}`);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return sessionFailure(`Unable to detect an Android Gradle project from ${input.cwd}: ${message}`);
     }
-  } else if (input.module) {
+  } else if (input.module !== undefined) {
     return sessionFailure('A module requires a project cwd.');
   }
 
-  if (input.outputDir) {
+  if (input.outputDir !== undefined) {
     const absoluteOutputDir = isAbsolute(input.outputDir);
-    if (!absoluteOutputDir && !projectRoot) {
+    if (!absoluteOutputDir && projectRoot === undefined) {
       return sessionFailure('A relative outputDir requires a project cwd.');
     }
 
@@ -104,20 +130,23 @@ export async function validateSessionDefaults(
     defaults.outputDir = outputDir;
   }
 
-  const devices = input.deviceId ? await dependencies.listDevices() : undefined;
-  const avds = input.avdName ? await dependencies.listAvds() : undefined;
+  const devices = input.deviceId !== undefined ? await dependencies.listDevices() : undefined;
+  const avds = input.avdName !== undefined ? await dependencies.listAvds() : undefined;
 
-  if (input.deviceId) {
+  if (input.deviceId !== undefined) {
     const matches = devices?.filter((device) => device.id === input.deviceId) ?? [];
     if (matches.length !== 1 || matches[0]?.state !== 'device') {
       return sessionFailure(`Requested device is unavailable or not ready: ${input.deviceId}`);
     }
   }
 
-  if (avds && !avds.ok) {
+  if (avds !== undefined && !avds.ok) {
     return avds;
   }
-  if (input.avdName && (avds?.avds.filter((avd) => avd.name === input.avdName).length ?? 0) !== 1) {
+  if (
+    input.avdName !== undefined &&
+    (avds?.avds.filter((avd) => avd.name === input.avdName).length ?? 0) !== 1
+  ) {
     return sessionFailure(`Requested AVD was not found: ${input.avdName}`);
   }
 

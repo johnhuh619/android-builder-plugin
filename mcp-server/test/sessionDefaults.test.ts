@@ -5,8 +5,21 @@ import { describe, expect, it } from 'vitest';
 import type { AdbDevice } from '../src/android/adb.js';
 import type { AvdInfo } from '../src/android/avd.js';
 import { detectProject } from '../src/project/gradle.js';
-import { createSessionDefaultsStore, resolveSessionDefaults, validateSessionDefaults, type SessionValidationDependencies } from '../src/session/defaults.js';
+import {
+  createSessionDefaultsStore,
+  resolveSessionDefaults,
+  validateSessionDefaults,
+  type SessionDefaults,
+  type SessionValidationDependencies
+} from '../src/session/defaults.js';
 import { fail, ok } from '../src/shared/result.js';
+
+const blankFieldCases = (
+  ['cwd', 'module', 'variant', 'applicationId', 'deviceId', 'avdName', 'outputDir'] as const
+).flatMap((field) => [
+  { field, description: 'empty', value: '' },
+  { field, description: 'whitespace-only', value: ' \t ' }
+]);
 
 function dependencies(options: { devices?: AdbDevice[]; avds?: AvdInfo[] } = {}): SessionValidationDependencies {
   return {
@@ -36,6 +49,49 @@ async function createAndroidFixture(): Promise<string> {
 describe('session defaults', () => {
   it('defaults the variant to debug without selecting a device or AVD', async () => {
     await expect(validateSessionDefaults({}, dependencies())).resolves.toEqual({ ok: true, defaults: { variant: 'debug' } });
+  });
+
+  it.each(blankFieldCases)(
+    'rejects a supplied $description $field before running discovery',
+    async ({ field, value }) => {
+      const calls = { project: 0, devices: 0, avds: 0 };
+      const baseDependencies = dependencies();
+      const trackingDependencies: SessionValidationDependencies = {
+        detectProject: (cwd) => {
+          calls.project += 1;
+          return baseDependencies.detectProject(cwd);
+        },
+        listDevices: async () => {
+          calls.devices += 1;
+          return [];
+        },
+        listAvds: async () => {
+          calls.avds += 1;
+          return ok({ avds: [] });
+        }
+      };
+
+      const result = await validateSessionDefaults({ [field]: value } as Partial<SessionDefaults>, trackingDependencies);
+
+      expect(result).toMatchObject({
+        ok: false,
+        classification: 'SESSION_INVALID',
+        stderrTail: expect.stringContaining(`${field} must not be blank`)
+      });
+      expect(calls).toEqual({ project: 0, devices: 0, avds: 0 });
+    }
+  );
+
+  it('preserves nonblank project and output paths containing internal spaces', async () => {
+    const cwd = '/repo with spaces';
+    const outputDir = 'artifacts/review shots';
+
+    const result = await validateSessionDefaults({ cwd, outputDir }, dependencies());
+
+    expect(result).toEqual({
+      ok: true,
+      defaults: { cwd, variant: 'debug', outputDir: join(cwd, outputDir) }
+    });
   });
 
   it('resolves nested project cwd and relative output directories under its Gradle root', async () => {
