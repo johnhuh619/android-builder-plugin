@@ -25,6 +25,7 @@ import {
   handleListGradleTasks,
   handlePressKey,
   handleRunGradle,
+  handleScaffoldComposeApp,
   handleScreenshot,
   handleSetSessionDefaults,
   handleStartBrowserMirror,
@@ -51,6 +52,20 @@ export function createServer(): McpServer {
       inputSchema: { sdkRoot: z.string().optional() }
     },
     handleAndroidDoctor
+  );
+
+  server.registerTool(
+    'scaffold_compose_app',
+    {
+      description: 'Create a locked native Compose application transactionally in a missing or empty destination.',
+      inputSchema: {
+        destination: z.string(),
+        projectName: z.string(),
+        applicationId: z.string(),
+        packageName: z.string().optional()
+      }
+    },
+    handleScaffoldComposeApp
   );
 
   server.registerTool(

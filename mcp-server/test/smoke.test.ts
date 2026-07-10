@@ -63,6 +63,7 @@ describe('MCP server bootstrap', () => {
         'run_gradle',
         'run_instrumented_tests',
         'run_unit_tests',
+        'scaffold_compose_app',
         'screenshot',
         'set_session_defaults',
         'start_browser_mirror',
@@ -76,7 +77,7 @@ describe('MCP server bootstrap', () => {
         'uninstall_app'
       ].sort()
     );
-    expect(Object.keys(server._registeredTools)).toHaveLength(32);
+    expect(Object.keys(server._registeredTools)).toHaveLength(33);
   });
 
   it('serializes JSON text content', () => {

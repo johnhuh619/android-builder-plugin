@@ -9,6 +9,7 @@ import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from
 import { runAndroidDoctor } from '../environment/androidDoctor.js';
 import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
+import { scaffoldComposeApp, type ScaffoldComposeAppInput } from '../project/scaffold.js';
 import {
   createSessionDefaultsStore,
   validateSessionDefaults,
@@ -79,6 +80,10 @@ export function jsonText(payload: unknown): JsonTextContent {
 
 export async function handleAndroidDoctor(input: { sdkRoot?: string }): Promise<JsonTextContent> {
   return jsonText(await runAndroidDoctor(input));
+}
+
+export async function handleScaffoldComposeApp(input: ScaffoldComposeAppInput): Promise<JsonTextContent> {
+  return jsonText(await scaffoldComposeApp(input));
 }
 
 export function gradleTaskForModule(module: string | undefined, task: string): string {
