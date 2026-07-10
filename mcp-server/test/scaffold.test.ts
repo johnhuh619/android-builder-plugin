@@ -1,4 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -171,6 +183,17 @@ describe('scaffoldComposeApp', () => {
     }
     expect(activity).toContain('rememberSaveable { mutableStateOf("") }');
     expect(activity).toContain('rememberSaveable { mutableStateOf(false) }');
+    expect(activity).toContain('fun fixtureStatus(advanced: Boolean): String =');
+    expect(activity).toContain('Text(fixtureStatus(advanced), Modifier.testTag("status"))');
+    expect(activity).not.toContain('Text(if (advanced) "Advanced" else "Ready"');
+
+    const unitTest = readFileSync(
+      resolve(input.destination, 'app/src/test/java/com/example/portfixture/PortFixtureUnitTest.kt'),
+      'utf8'
+    );
+    expect(unitTest).toContain('assertEquals("Ready", fixtureStatus(false))');
+    expect(unitTest).toContain('assertEquals("Advanced", fixtureStatus(true))');
+    expect(unitTest).not.toContain('assertEquals("Ready", "Ready")');
 
     const instrumentedTest = readFileSync(
       resolve(
@@ -197,6 +220,157 @@ describe('scaffoldComposeApp', () => {
     expect(existsSync(resolve(input.destination, 'settings.gradle.kts'))).toBe(true);
   });
 
+  it('preserves an empty destination created while the wrapper runs', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let externalIdentity: { dev: bigint; ino: bigint } | undefined;
+    const run = successfulWrapperRunner(() => {
+      mkdirSync(input.destination);
+      const stats = lstatSync(input.destination, { bigint: true });
+      externalIdentity = { dev: stats.dev, ino: stats.ino };
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+
+    const finalStats = lstatSync(input.destination, { bigint: true });
+    expect(result.ok).toBe(true);
+    expect({ dev: finalStats.dev, ino: finalStats.ino }).toEqual(externalIdentity);
+  });
+
+  it('rolls back only its own paths when a child appears after the final safety check', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let externalRootIdentity: { dev: bigint; ino: bigint } | undefined;
+    let externalFileIdentity: { dev: bigint; ino: bigint } | undefined;
+
+    const result = await scaffoldComposeApp(
+      input,
+      successfulWrapperRunner(),
+      {
+        beforeFileMaterialization(relativePath, outputPath) {
+          if (relativePath !== 'settings.gradle.kts') {
+            return;
+          }
+
+          const rootStats = lstatSync(input.destination, { bigint: true });
+          externalRootIdentity = { dev: rootStats.dev, ino: rootStats.ino };
+          writeFileSync(outputPath, 'external', { flag: 'wx' });
+          const fileStats = lstatSync(outputPath, { bigint: true });
+          externalFileIdentity = { dev: fileStats.dev, ino: fileStats.ino };
+        }
+      }
+    );
+
+    const finalRootStats = lstatSync(input.destination, { bigint: true });
+    const finalFileStats = lstatSync(resolve(input.destination, 'settings.gradle.kts'), { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(existsSync(resolve(input.destination, '.gitignore'))).toBe(false);
+    expect(readFileSync(resolve(input.destination, 'settings.gradle.kts'), 'utf8')).toBe('external');
+    expect({ dev: finalRootStats.dev, ino: finalRootStats.ino }).toEqual(externalRootIdentity);
+    expect({ dev: finalFileStats.dev, ino: finalFileStats.ino }).toEqual(externalFileIdentity);
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('does not adopt a file that replaces a materialized path before ownership is recorded', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let externalIdentity: { dev: bigint; ino: bigint } | undefined;
+
+    const result = await scaffoldComposeApp(
+      input,
+      successfulWrapperRunner(),
+      {
+        afterFileMaterialization(relativePath, outputPath) {
+          if (relativePath !== '.gitignore') {
+            return;
+          }
+
+          unlinkSync(outputPath);
+          writeFileSync(outputPath, 'external', { flag: 'wx' });
+          const stats = lstatSync(outputPath, { bigint: true });
+          externalIdentity = { dev: stats.dev, ino: stats.ino };
+        }
+      }
+    );
+
+    const finalStats = lstatSync(resolve(input.destination, '.gitignore'), { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(readFileSync(resolve(input.destination, '.gitignore'), 'utf8')).toBe('external');
+    expect({ dev: finalStats.dev, ino: finalStats.ino }).toEqual(externalIdentity);
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('preserves a directory replaced after the practical mkdir identity boundary', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let externalRootIdentity: { dev: bigint; ino: bigint } | undefined;
+    let externalDirectoryIdentity: { dev: bigint; ino: bigint } | undefined;
+
+    const result = await scaffoldComposeApp(
+      input,
+      successfulWrapperRunner(),
+      {
+        afterDirectoryMaterialization(relativePath, outputPath) {
+          if (relativePath !== 'app') {
+            return;
+          }
+
+          const rootStats = lstatSync(input.destination, { bigint: true });
+          externalRootIdentity = { dev: rootStats.dev, ino: rootStats.ino };
+          rmdirSync(outputPath);
+          mkdirSync(outputPath);
+          writeFileSync(resolve(outputPath, 'external.txt'), 'external');
+          const directoryStats = lstatSync(outputPath, { bigint: true });
+          externalDirectoryIdentity = { dev: directoryStats.dev, ino: directoryStats.ino };
+        }
+      }
+    );
+
+    const finalRootStats = lstatSync(input.destination, { bigint: true });
+    const finalDirectoryStats = lstatSync(resolve(input.destination, 'app'), { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(existsSync(resolve(input.destination, '.gitignore'))).toBe(false);
+    expect(readdirSync(resolve(input.destination, 'app'))).toEqual(['external.txt']);
+    expect(readFileSync(resolve(input.destination, 'app/external.txt'), 'utf8')).toBe('external');
+    expect({ dev: finalRootStats.dev, ino: finalRootStats.ino }).toEqual(externalRootIdentity);
+    expect({ dev: finalDirectoryStats.dev, ino: finalDirectoryStats.ino }).toEqual(externalDirectoryIdentity);
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('detects and preserves an unexpected empty directory created during materialization', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let externalRootIdentity: { dev: bigint; ino: bigint } | undefined;
+    let externalDirectoryIdentity: { dev: bigint; ino: bigint } | undefined;
+
+    const result = await scaffoldComposeApp(
+      input,
+      successfulWrapperRunner(),
+      {
+        beforeFileMaterialization(relativePath) {
+          if (relativePath !== 'settings.gradle.kts') {
+            return;
+          }
+
+          const rootStats = lstatSync(input.destination, { bigint: true });
+          externalRootIdentity = { dev: rootStats.dev, ino: rootStats.ino };
+          const externalDirectory = resolve(input.destination, 'external-empty');
+          mkdirSync(externalDirectory);
+          const directoryStats = lstatSync(externalDirectory, { bigint: true });
+          externalDirectoryIdentity = { dev: directoryStats.dev, ino: directoryStats.ino };
+        }
+      }
+    );
+
+    const finalRootStats = lstatSync(input.destination, { bigint: true });
+    const finalDirectoryStats = lstatSync(resolve(input.destination, 'external-empty'), { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(readdirSync(input.destination)).toEqual(['external-empty']);
+    expect({ dev: finalRootStats.dev, ino: finalRootStats.ino }).toEqual(externalRootIdentity);
+    expect({ dev: finalDirectoryStats.dev, ino: finalDirectoryStats.ino }).toEqual(externalDirectoryIdentity);
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
   it('refuses a non-empty destination before invoking Gradle', async () => {
     const tempDir = createTempDir();
     const input = fixtureInput(tempDir);
@@ -209,6 +383,51 @@ describe('scaffoldComposeApp', () => {
     expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
     expect(run).not.toHaveBeenCalled();
     expect(readFileSync(resolve(input.destination, 'keep.txt'), 'utf8')).toBe('keep');
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('rejects a dangling destination symlink before invoking Gradle', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const missingTarget = resolve(tempDir, 'missing-target');
+    symlinkSync(missingTarget, input.destination, 'dir');
+    const symlinkIdentity = lstatSync(input.destination, { bigint: true });
+    const run = successfulWrapperRunner();
+
+    const result = await scaffoldComposeApp(input, run);
+
+    const finalIdentity = lstatSync(input.destination, { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(run).not.toHaveBeenCalled();
+    expect(lstatSync(input.destination).isSymbolicLink()).toBe(true);
+    expect(existsSync(missingTarget)).toBe(false);
+    expect({ dev: finalIdentity.dev, ino: finalIdentity.ino }).toEqual({
+      dev: symlinkIdentity.dev,
+      ino: symlinkIdentity.ino
+    });
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('rejects a directory-target destination symlink before invoking Gradle', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const target = resolve(tempDir, 'external-target');
+    mkdirSync(target);
+    symlinkSync(target, input.destination, 'dir');
+    const symlinkIdentity = lstatSync(input.destination, { bigint: true });
+    const run = successfulWrapperRunner();
+
+    const result = await scaffoldComposeApp(input, run);
+
+    const finalIdentity = lstatSync(input.destination, { bigint: true });
+    expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
+    expect(run).not.toHaveBeenCalled();
+    expect(lstatSync(input.destination).isSymbolicLink()).toBe(true);
+    expect(readdirSync(target)).toEqual([]);
+    expect({ dev: finalIdentity.dev, ino: finalIdentity.ino }).toEqual({
+      dev: symlinkIdentity.dev,
+      ino: symlinkIdentity.ino
+    });
     expect(stagingEntries(tempDir, input.destination)).toEqual([]);
   });
 

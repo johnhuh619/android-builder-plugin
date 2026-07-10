@@ -1,12 +1,12 @@
 import {
   chmodSync,
-  existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
-  renameSync,
   rmdirSync,
   rmSync,
-  statSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -142,21 +142,41 @@ function validateInput(input: ScaffoldComposeAppInput): Failure | null {
   return null;
 }
 
-function inspectDestination(destination: string): Failure | null {
-  if (!existsSync(destination)) {
-    return null;
-  }
+interface DestinationInspection {
+  exists: boolean;
+  failure: Failure | null;
+}
 
+interface ScaffoldMaterializationHooks {
+  beforeFileMaterialization?: (relativePath: string, outputPath: string) => void;
+  afterFileMaterialization?: (relativePath: string, outputPath: string) => void;
+  afterDirectoryMaterialization?: (relativePath: string, outputPath: string) => void;
+}
+
+function inspectDestination(destination: string): DestinationInspection {
   try {
-    if (!statSync(destination).isDirectory() || readdirSync(destination).length > 0) {
-      return destinationFailure(destination, `Refusing to overwrite non-empty destination: ${destination}`);
+    const stats = lstatSync(destination);
+    if (stats.isSymbolicLink()) {
+      return {
+        exists: true,
+        failure: destinationFailure(destination, `Refusing destination symlink: ${destination}`)
+      };
+    }
+    if (!stats.isDirectory() || readdirSync(destination).length > 0) {
+      return {
+        exists: true,
+        failure: destinationFailure(destination, `Refusing to overwrite non-empty destination: ${destination}`)
+      };
     }
   } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return { exists: false, failure: null };
+    }
     const message = error instanceof Error ? error.message : String(error);
-    return destinationFailure(destination, message);
+    return { exists: true, failure: destinationFailure(destination, message) };
   }
 
-  return null;
+  return { exists: true, failure: null };
 }
 
 function humanizeProjectName(projectName: string): string {
@@ -306,6 +326,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+fun fixtureStatus(advanced: Boolean): String = if (advanced) "Advanced" else "Ready"
+
 @Composable
 fun ${projectName}App() {
     var name by rememberSaveable { mutableStateOf("") }
@@ -330,7 +352,7 @@ fun ${projectName}App() {
                 onClick = { advanced = true },
                 modifier = Modifier.testTag("advance_button")
             ) { Text("Advance") }
-            Text(if (advanced) "Advanced" else "Ready", Modifier.testTag("status"))
+            Text(fixtureStatus(advanced), Modifier.testTag("status"))
             Surface(Modifier.fillMaxWidth().height(160.dp).testTag("media_fixture")) {
                 Box(contentAlignment = Alignment.Center) { Text("Media fixture") }
             }
@@ -366,8 +388,9 @@ import org.junit.Test
 
 class ${projectName}UnitTest {
     @Test
-    fun fixture_isDeterministic() {
-        assertEquals("Ready", "Ready")
+    fun fixtureStatus_mapsBothStates() {
+        assertEquals("Ready", fixtureStatus(false))
+        assertEquals("Advanced", fixtureStatus(true))
     }
 }
 `;
@@ -489,7 +512,7 @@ function listFiles(root: string): string[] {
   const visit = (directory: string): void => {
     for (const entry of readdirSync(directory).sort()) {
       const path = join(directory, entry);
-      if (statSync(path).isDirectory()) {
+      if (lstatSync(path).isDirectory()) {
         visit(path);
       } else {
         files.push(relative(root, path).split(sep).join('/'));
@@ -501,30 +524,193 @@ function listFiles(root: string): string[] {
   return files.sort();
 }
 
-function promoteScaffold(staging: string, destination: string): Failure | null {
-  const destinationProblem = inspectDestination(destination);
-  if (destinationProblem) {
-    return destinationProblem;
+function expectedTreeEntries(files: string[]): string[] {
+  const entries = new Set(files);
+
+  for (const file of files) {
+    const parentParts = dirname(file).split('/').filter((part) => part !== '.');
+    for (let index = 1; index <= parentParts.length; index += 1) {
+      entries.add(`${parentParts.slice(0, index).join('/')}/`);
+    }
   }
 
-  try {
-    if (existsSync(destination)) {
-      rmdirSync(destination);
+  return [...entries].sort();
+}
+
+function listTreeEntries(root: string): string[] {
+  const entries: string[] = [];
+
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory).sort()) {
+      const path = join(directory, entry);
+      const relativePath = relative(root, path).split(sep).join('/');
+      if (lstatSync(path).isDirectory()) {
+        entries.push(`${relativePath}/`);
+        visit(path);
+      } else {
+        entries.push(relativePath);
+      }
     }
-    renameSync(staging, destination);
+  };
+
+  visit(root);
+  return entries.sort();
+}
+
+interface OwnedPath {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+  kind: 'file' | 'directory';
+}
+
+function captureOwnedPath(path: string, kind: OwnedPath['kind']): OwnedPath {
+  const stats = lstatSync(path, { bigint: true });
+  return { path, dev: stats.dev, ino: stats.ino, kind };
+}
+
+function matchesOwnedPath(ownedPath: OwnedPath): boolean {
+  try {
+    const stats = lstatSync(ownedPath.path, { bigint: true });
+    const kindMatches = ownedPath.kind === 'file' ? stats.isFile() : stats.isDirectory();
+    return kindMatches && stats.dev === ownedPath.dev && stats.ino === ownedPath.ino;
+  } catch {
+    return false;
+  }
+}
+
+function rollbackOwnedPaths(ownedPaths: OwnedPath[]): void {
+  for (const ownedPath of [...ownedPaths].reverse()) {
+    if (!matchesOwnedPath(ownedPath)) {
+      continue;
+    }
+
+    try {
+      if (ownedPath.kind === 'file') {
+        unlinkSync(ownedPath.path);
+      } else {
+        rmdirSync(ownedPath.path);
+      }
+    } catch {
+      // Preserve paths that changed or gained external content during rollback.
+    }
+  }
+}
+
+function collisionError(message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = 'EEXIST';
+  return error;
+}
+
+function assertMaterializationIdentities(rootIdentity: OwnedPath, ownedPaths: OwnedPath[]): void {
+  if (!matchesOwnedPath(rootIdentity) || !ownedPaths.every(matchesOwnedPath)) {
+    throw collisionError('A scaffold path changed identity while it was being materialized.');
+  }
+}
+
+function materializeScaffoldFiles(
+  staging: string,
+  destination: string,
+  files: string[],
+  destinationExisted: boolean,
+  hooks: ScaffoldMaterializationHooks
+): Failure | null {
+  const createdDirectories = new Set<string>();
+  const ownedPaths: OwnedPath[] = [];
+  let rootIdentity: OwnedPath;
+
+  try {
+    if (!destinationExisted) {
+      mkdirSync(destination);
+      rootIdentity = captureOwnedPath(destination, 'directory');
+      ownedPaths.push(rootIdentity);
+    } else {
+      const rootStats = lstatSync(destination);
+      if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+        throw collisionError(`Destination changed before scaffold materialization: ${destination}`);
+      }
+      rootIdentity = captureOwnedPath(destination, 'directory');
+    }
+
+    for (const file of [...files].sort()) {
+      const parentParts = dirname(file).split('/').filter((part) => part !== '.');
+      let parent = destination;
+
+      for (const part of parentParts) {
+        parent = join(parent, part);
+        if (!createdDirectories.has(parent)) {
+          assertMaterializationIdentities(rootIdentity, ownedPaths);
+          mkdirSync(parent);
+          createdDirectories.add(parent);
+          const ownedDirectory = captureOwnedPath(parent, 'directory');
+          ownedPaths.push(ownedDirectory);
+          hooks.afterDirectoryMaterialization?.(
+            relative(destination, parent).split(sep).join('/'),
+            parent
+          );
+          assertMaterializationIdentities(rootIdentity, ownedPaths);
+        }
+      }
+
+      assertMaterializationIdentities(rootIdentity, ownedPaths);
+      const sourcePath = join(staging, file);
+      const outputPath = join(destination, file);
+      const sourceStats = lstatSync(sourcePath, { bigint: true });
+      if (!sourceStats.isFile()) {
+        throw new Error(`Staged scaffold path is not a regular file: ${file}`);
+      }
+      const ownedFile: OwnedPath = {
+        path: outputPath,
+        dev: sourceStats.dev,
+        ino: sourceStats.ino,
+        kind: 'file'
+      };
+
+      hooks.beforeFileMaterialization?.(file, outputPath);
+      linkSync(sourcePath, outputPath);
+      ownedPaths.push(ownedFile);
+      hooks.afterFileMaterialization?.(file, outputPath);
+      if (!matchesOwnedPath(ownedFile)) {
+        throw collisionError(`Scaffold file changed identity during materialization: ${file}`);
+      }
+    }
+
+    if (JSON.stringify(listTreeEntries(destination)) !== JSON.stringify(expectedTreeEntries(files))) {
+      throw collisionError('Unexpected content appeared while the scaffold was being materialized.');
+    }
+
+    assertMaterializationIdentities(rootIdentity, ownedPaths);
+
     return null;
   } catch (error) {
+    rollbackOwnedPaths(ownedPaths);
     const message = error instanceof Error ? error.message : String(error);
-    if (existsSync(destination)) {
-      return destinationFailure(destination, `Destination changed during scaffold promotion: ${message}`);
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST') {
+      return destinationFailure(destination, `Destination changed during scaffold materialization: ${message}`);
     }
     return fail('COMMAND_FAILED', COMMAND, null, '', message);
   }
 }
 
+function promoteScaffold(
+  staging: string,
+  destination: string,
+  files: string[],
+  hooks: ScaffoldMaterializationHooks
+): Failure | null {
+  const inspection = inspectDestination(destination);
+  if (inspection.failure) {
+    return inspection.failure;
+  }
+
+  return materializeScaffoldFiles(staging, destination, files, inspection.exists, hooks);
+}
+
 export async function scaffoldComposeApp(
   input: ScaffoldComposeAppInput,
-  run: ScaffoldCommandRunner = runCommand
+  run: ScaffoldCommandRunner = runCommand,
+  hooks: ScaffoldMaterializationHooks = {}
 ): Promise<Success<{ destination: string; files: string[]; versions: ScaffoldVersions }> | Failure> {
   const validationProblem = validateInput(input);
   if (validationProblem) {
@@ -532,9 +718,9 @@ export async function scaffoldComposeApp(
   }
 
   const destination = resolve(input.destination);
-  const destinationProblem = inspectDestination(destination);
-  if (destinationProblem) {
-    return destinationProblem;
+  const destinationInspection = inspectDestination(destination);
+  if (destinationInspection.failure) {
+    return destinationInspection.failure;
   }
 
   const packageName = input.packageName ?? input.applicationId;
@@ -572,7 +758,7 @@ export async function scaffoldComposeApp(
       );
     }
 
-    const promotionProblem = promoteScaffold(staging, destination);
+    const promotionProblem = promoteScaffold(staging, destination, files, hooks);
     if (promotionProblem) {
       return promotionProblem;
     }
