@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { runCommand, type CommandResult } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
@@ -60,7 +62,26 @@ const REQUIRED = {
   buildTools: '36.0.0'
 } as const;
 
-const REQUIRED_LICENSE_FILES = ['android-sdk-license', 'android-sdk-preview-license'] as const;
+interface PackageLicenseRequirement {
+  id: string;
+  token: string;
+}
+
+interface ParsedPackageMetadata {
+  apiLevel: string | null;
+  displayName: string | null;
+  revision: string | null;
+  licenses: PackageLicenseRequirement[];
+}
+
+interface PackageProbe {
+  installPath: string | null;
+  metadataPath: string | null;
+  installed: boolean;
+  metadata: ParsedPackageMetadata | null;
+}
+
+type XmlRecord = Record<string, unknown>;
 
 function defaultDependencies(): AndroidDoctorDependencies {
   return {
@@ -96,6 +117,120 @@ function javaMajor(version: string): number | null {
 
 function gradleVersion(output: string): string | null {
   return output.match(/^Gradle\s+([^\s]+)$/m)?.[1] ?? null;
+}
+
+function asXmlRecord(value: unknown): XmlRecord | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as XmlRecord) : null;
+}
+
+function asXmlArray(value: unknown): unknown[] {
+  if (value === undefined || value === null) {
+    return [];
+  }
+
+  return Array.isArray(value) ? value : [value];
+}
+
+function asXmlString(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function revisionVersion(value: unknown): string | null {
+  const revision = asXmlRecord(value);
+  const major = asXmlString(revision?.major);
+  if (!major) {
+    return null;
+  }
+
+  return `${major}.${asXmlString(revision?.minor) ?? '0'}.${asXmlString(revision?.micro) ?? '0'}`;
+}
+
+function parsePackageMetadata(xml: string, expectedPackagePath: string): ParsedPackageMetadata | null {
+  if (XMLValidator.validate(xml) !== true) {
+    return null;
+  }
+
+  try {
+    const parsed = new XMLParser({
+      ignoreAttributes: false,
+      attributeNamePrefix: '',
+      removeNSPrefix: true,
+      parseTagValue: false
+    }).parse(xml) as unknown;
+    const repository = asXmlRecord(asXmlRecord(parsed)?.repository);
+    if (!repository) {
+      return null;
+    }
+
+    const packageMetadata = asXmlArray(repository.localPackage)
+      .map(asXmlRecord)
+      .find((candidate) => asXmlString(candidate?.path) === expectedPackagePath);
+    if (!packageMetadata) {
+      return null;
+    }
+
+    const licenseTexts = new Map<string, string>();
+    for (const rawLicense of asXmlArray(repository.license)) {
+      const license = asXmlRecord(rawLicense);
+      const id = asXmlString(license?.id)?.trim();
+      const body = asXmlString(license?.['#text']);
+      if (id && /^[a-z0-9._-]+$/i.test(id) && id !== '.' && id !== '..' && body && asXmlString(license?.type) === 'text') {
+        licenseTexts.set(id, body);
+      }
+    }
+
+    const licenses: PackageLicenseRequirement[] = [];
+    for (const rawUse of asXmlArray(packageMetadata['uses-license'])) {
+      const reference = asXmlString(asXmlRecord(rawUse)?.ref)?.trim();
+      const body = reference ? licenseTexts.get(reference) : undefined;
+      if (!reference || body === undefined) {
+        return null;
+      }
+
+      licenses.push({
+        id: reference,
+        token: createHash('sha1').update(body, 'utf8').digest('hex')
+      });
+    }
+
+    if (licenses.length === 0) {
+      return null;
+    }
+
+    const typeDetails = asXmlRecord(packageMetadata['type-details']);
+    const platformDetails = asXmlRecord(typeDetails?.['platform-details']);
+
+    return {
+      apiLevel: asXmlString(typeDetails?.['api-level'] ?? platformDetails?.['api-level']),
+      displayName: asXmlString(packageMetadata['display-name'])?.trim() ?? null,
+      revision: revisionVersion(packageMetadata.revision),
+      licenses
+    };
+  } catch {
+    return null;
+  }
+}
+
+function probePackage(
+  sdkRoot: string | null,
+  relativePath: string[],
+  expectedPackagePath: string,
+  dependencies: AndroidDoctorDependencies
+): PackageProbe {
+  const installPath = sdkRoot ? join(sdkRoot, ...relativePath) : null;
+  const metadataPath = installPath ? join(installPath, 'package.xml') : null;
+  const installed = installPath !== null && dependencies.pathExists(installPath);
+
+  if (!installed || !metadataPath || !dependencies.pathExists(metadataPath)) {
+    return { installPath, metadataPath, installed, metadata: null };
+  }
+
+  return {
+    installPath,
+    metadataPath,
+    installed,
+    metadata: parsePackageMetadata(dependencies.readText(metadataPath), expectedPackagePath)
+  };
 }
 
 async function runFromPathFirst(
@@ -166,64 +301,96 @@ function sdkToolCheck(
       });
 }
 
-function platformCheck(sdkRoot: string | null, dependencies: AndroidDoctorDependencies): DoctorCheck {
-  const relativePath = join('platforms', `android-${REQUIRED.compileSdk}`);
-  const path = sdkRoot ? join(sdkRoot, relativePath) : null;
-  const metadataPath = path ? join(path, 'package.xml') : null;
+function hasValidPlatformMetadata(probe: PackageProbe): boolean {
+  return (
+    probe.metadata?.apiLevel === REQUIRED.compileSdk &&
+    probe.metadata.displayName === `Android SDK Platform ${REQUIRED.compileSdk}`
+  );
+}
 
-  if (!path || !metadataPath || !dependencies.pathExists(path) || !dependencies.pathExists(metadataPath)) {
-    return check('platform', 'fail', `Android SDK Platform ${REQUIRED.compileSdk} is not installed.`, {
-      nextAction: `Install Android SDK Platform ${REQUIRED.compileSdk} using sdkmanager \"platforms;android-${REQUIRED.compileSdk}\".`
+function hasValidBuildToolsMetadata(probe: PackageProbe): boolean {
+  return probe.metadata?.revision === REQUIRED.buildTools;
+}
+
+function platformCheck(probe: PackageProbe): DoctorCheck {
+  if (probe.installed && hasValidPlatformMetadata(probe)) {
+    return check('platform', 'pass', probe.metadata?.displayName ?? `Android SDK Platform ${REQUIRED.compileSdk}`, {
+      path: probe.installPath ?? undefined,
+      version: probe.metadata?.apiLevel ?? undefined
     });
   }
 
-  const metadata = dependencies.readText(metadataPath);
-  const apiLevel = metadata.match(/<api-level>\s*([^<\s]+)\s*<\/api-level>/i)?.[1];
-  const displayName = metadata.match(/<display-name>\s*([^<]+?)\s*<\/display-name>/i)?.[1]?.trim();
+  return check(
+    'platform',
+    'fail',
+    probe.installed
+      ? `Installed platform metadata does not describe Android SDK Platform ${REQUIRED.compileSdk}.`
+      : `Android SDK Platform ${REQUIRED.compileSdk} is not installed.`,
+    {
+      path: probe.installPath ?? undefined,
+      version: probe.metadata?.apiLevel ?? undefined,
+      nextAction: `Install Android SDK Platform ${REQUIRED.compileSdk} using sdkmanager \"platforms;android-${REQUIRED.compileSdk}\".`
+    }
+  );
+}
 
-  if (apiLevel === REQUIRED.compileSdk && displayName === `Android SDK Platform ${REQUIRED.compileSdk}`) {
-    return check('platform', 'pass', displayName, { path, version: apiLevel });
+function buildToolsCheck(probe: PackageProbe): DoctorCheck {
+  if (probe.installed && hasValidBuildToolsMetadata(probe)) {
+    return check('buildTools', 'pass', `Android SDK Build-Tools ${REQUIRED.buildTools} is installed.`, {
+      path: probe.installPath ?? undefined,
+      version: REQUIRED.buildTools
+    });
   }
 
-  return check('platform', 'fail', `Installed platform metadata does not describe Android SDK Platform ${REQUIRED.compileSdk}.`, {
-    path,
-    version: apiLevel,
-    nextAction: `Install Android SDK Platform ${REQUIRED.compileSdk} using sdkmanager \"platforms;android-${REQUIRED.compileSdk}\".`
-  });
+  return check(
+    'buildTools',
+    'fail',
+    probe.installed
+      ? `Installed build-tools metadata does not describe Android SDK Build-Tools ${REQUIRED.buildTools}.`
+      : `Android SDK Build-Tools ${REQUIRED.buildTools} is not installed.`,
+    {
+      path: probe.installPath ?? undefined,
+      version: probe.metadata?.revision ?? undefined,
+      nextAction: `Install Android SDK Build-Tools ${REQUIRED.buildTools} using sdkmanager \"build-tools;${REQUIRED.buildTools}\".`
+    }
+  );
 }
 
-function buildToolsCheck(sdkRoot: string | null, dependencies: AndroidDoctorDependencies): DoctorCheck {
-  const path = sdkRoot ? join(sdkRoot, 'build-tools', REQUIRED.buildTools) : null;
-
-  return path && dependencies.pathExists(path)
-    ? check('buildTools', 'pass', `Android SDK Build-Tools ${REQUIRED.buildTools} is installed.`, {
-        path,
-        version: REQUIRED.buildTools
-      })
-    : check('buildTools', 'fail', `Android SDK Build-Tools ${REQUIRED.buildTools} is not installed.`, {
-        nextAction: `Install Android SDK Build-Tools ${REQUIRED.buildTools} using sdkmanager \"build-tools;${REQUIRED.buildTools}\".`
-      });
-}
-
-function licensesCheck(sdkRoot: string | null, dependencies: AndroidDoctorDependencies): DoctorCheck {
+function licensesCheck(
+  sdkRoot: string | null,
+  dependencies: AndroidDoctorDependencies,
+  platformProbe: PackageProbe,
+  buildToolsProbe: PackageProbe
+): DoctorCheck {
   if (!sdkRoot) {
     return check('licenses', 'fail', 'Android SDK root was not found.', {
       nextAction: 'Run sdkmanager --licenses after configuring the Android SDK root.'
     });
   }
 
-  const accepted = REQUIRED_LICENSE_FILES.every((file) => {
-    const path = join(sdkRoot, 'licenses', file);
-    if (!dependencies.pathExists(path)) {
-      return false;
-    }
+  const packageProbes = [platformProbe, ...(buildToolsProbe.installed ? [buildToolsProbe] : [])];
+  const metadataIsValid =
+    hasValidPlatformMetadata(platformProbe) &&
+    (!buildToolsProbe.installed || hasValidBuildToolsMetadata(buildToolsProbe));
+  const requirements = packageProbes.flatMap((probe) => probe.metadata?.licenses ?? []);
+  const accepted =
+    metadataIsValid &&
+    requirements.length > 0 &&
+    requirements.every((requirement) => {
+      const path = join(sdkRoot, 'licenses', requirement.id);
+      if (!dependencies.pathExists(path)) {
+        return false;
+      }
 
-    return dependencies.readText(path).split(/\r?\n/).some((token) => /^[a-f0-9]{40}$/i.test(token.trim()));
-  });
+      return dependencies
+        .readText(path)
+        .split(/\r?\n/)
+        .some((token) => token.trim().toLowerCase() === requirement.token);
+    });
 
   return accepted
-    ? check('licenses', 'pass', 'Required Android SDK license files contain accepted tokens.', { path: join(sdkRoot, 'licenses') })
-    : check('licenses', 'fail', 'Required Android SDK license files do not contain accepted tokens.', {
+    ? check('licenses', 'pass', 'Required installed-package licenses are accepted.', { path: join(sdkRoot, 'licenses') })
+    : check('licenses', 'fail', 'Required installed-package license evidence is missing or invalid.', {
         path: join(sdkRoot, 'licenses'),
         nextAction: 'Run sdkmanager --licenses and accept the required Android SDK licenses.'
       });
@@ -308,6 +475,18 @@ export async function runAndroidDoctor(
       : check('sdkRoot', 'fail', 'Android SDK root was not found.', {
           nextAction: 'Set ANDROID_HOME or ANDROID_SDK_ROOT to an installed Android SDK.'
         });
+    const platformProbe = probePackage(
+      sdkRoot,
+      ['platforms', `android-${REQUIRED.compileSdk}`],
+      `platforms;android-${REQUIRED.compileSdk}`,
+      dependencies
+    );
+    const buildToolsProbe = probePackage(
+      sdkRoot,
+      ['build-tools', REQUIRED.buildTools],
+      `build-tools;${REQUIRED.buildTools}`,
+      dependencies
+    );
 
     const checks = [
       javaCheck,
@@ -330,9 +509,9 @@ export async function runAndroidDoctor(
         [join('cmdline-tools', 'latest', 'bin', executable('avdmanager')), join('cmdline-tools', 'bin', executable('avdmanager'))],
         'Install Android SDK Command-line Tools (latest).'
       ),
-      platformCheck(sdkRoot, dependencies),
-      buildToolsCheck(sdkRoot, dependencies),
-      licensesCheck(sdkRoot, dependencies)
+      platformCheck(platformProbe),
+      buildToolsCheck(buildToolsProbe),
+      licensesCheck(sdkRoot, dependencies, platformProbe, buildToolsProbe)
     ];
 
     return ok({

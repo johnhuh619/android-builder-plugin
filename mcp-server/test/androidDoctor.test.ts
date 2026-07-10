@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { runAndroidDoctor, type AndroidDoctorDependencies } from '../src/environment/androidDoctor.js';
 import { fail, ok } from '../src/shared/result.js';
 
-const ANDROID_SDK_LICENSE = '24333f8a63b6825ea9c5514f83c2829b004d1fee';
+const ANDROID_SDK_LICENSE_ID = 'android-sdk-license';
+const ANDROID_SDK_LICENSE_BODY = 'Fixture Android SDK License & Terms\n\nAccepted for deterministic tests.';
+const ANDROID_SDK_LICENSE_XML_BODY = 'Fixture Android SDK License &amp; Terms\n\nAccepted for deterministic tests.';
+const ANDROID_SDK_LICENSE = createHash('sha1').update(ANDROID_SDK_LICENSE_BODY, 'utf8').digest('hex');
 const ANDROID_SDK_PREVIEW_LICENSE = '84831b9409646a918e30573bab4c9c91346d8abd';
+const DIFFERENT_VALID_LICENSE_TOKEN = createHash('sha1').update('Different valid-looking license', 'utf8').digest('hex');
 
 interface FixtureOptions {
   env?: NodeJS.ProcessEnv;
@@ -78,6 +83,45 @@ function createFixture(options: FixtureOptions = {}): {
   };
 }
 
+function packageXml(
+  packagePath: string,
+  packageBody: string[],
+  usesLicenseRef = ANDROID_SDK_LICENSE_ID
+): string {
+  return [
+    '<repository>',
+    `  <license id="${ANDROID_SDK_LICENSE_ID}" type="text">${ANDROID_SDK_LICENSE_XML_BODY}</license>`,
+    `  <localPackage path="${packagePath}">`,
+    ...packageBody.map((line) => `    ${line}`),
+    `    <uses-license ref="${usesLicenseRef}"/>`,
+    '  </localPackage>',
+    '</repository>'
+  ].join('\n');
+}
+
+function platformPackageXml(usesLicenseRef = ANDROID_SDK_LICENSE_ID): string {
+  return packageXml(
+    'platforms;android-36.1',
+    [
+      '<type-details><api-level>36.1</api-level><extension-level>20</extension-level></type-details>',
+      '<display-name>Android SDK Platform 36.1</display-name>'
+    ],
+    usesLicenseRef
+  );
+}
+
+function buildToolsPackageXml(usesLicenseRef = ANDROID_SDK_LICENSE_ID): string {
+  return packageXml(
+    'build-tools;36.0.0',
+    [
+      '<type-details/>',
+      '<revision><major>36</major><minor>0</minor><micro>0</micro></revision>',
+      '<display-name>Android SDK Build-Tools 36</display-name>'
+    ],
+    usesLicenseRef
+  );
+}
+
 function completeSdkFixture(root: string): FixtureOptions {
   return {
     paths: [
@@ -89,16 +133,13 @@ function completeSdkFixture(root: string): FixtureOptions {
       join(root, 'platforms', 'android-36.1'),
       join(root, 'platforms', 'android-36.1', 'package.xml'),
       join(root, 'build-tools', '36.0.0'),
+      join(root, 'build-tools', '36.0.0', 'package.xml'),
       join(root, 'licenses', 'android-sdk-license'),
       join(root, 'licenses', 'android-sdk-preview-license')
     ],
     texts: {
-      [join(root, 'platforms', 'android-36.1', 'package.xml')]: [
-        '<localPackage path="platforms;android-36.1">',
-        '  <type-details><platform-details><api-level>36.1</api-level></platform-details></type-details>',
-        '  <display-name>Android SDK Platform 36.1</display-name>',
-        '</localPackage>'
-      ].join('\n'),
+      [join(root, 'platforms', 'android-36.1', 'package.xml')]: platformPackageXml(),
+      [join(root, 'build-tools', '36.0.0', 'package.xml')]: buildToolsPackageXml(),
       [join(root, 'licenses', 'android-sdk-license')]: ANDROID_SDK_LICENSE,
       [join(root, 'licenses', 'android-sdk-preview-license')]: ANDROID_SDK_PREVIEW_LICENSE
     }
@@ -327,7 +368,7 @@ describe('Android environment doctor', () => {
     expect(check(result.report, 'androidStudio')).toMatchObject({ status: 'warn' });
   });
 
-  it('reads installed package metadata and current accepted license tokens', async () => {
+  it('accepts the exact SHA-1 token derived from decoded installed-package license text', async () => {
     const sdkRoot = '/env/android-sdk';
     const fixture = createFixture({ ...completeSdkFixture(sdkRoot), env: { ANDROID_HOME: sdkRoot } });
 
@@ -349,6 +390,94 @@ describe('Android environment doctor', () => {
       version: '36.0.0'
     });
     expect(check(result.report, 'licenses')).toMatchObject({ status: 'pass' });
+  });
+
+  it('rejects a different valid 40-hex token for the referenced package license', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      texts: {
+        ...sdk.texts,
+        [join(sdkRoot, 'licenses', ANDROID_SDK_LICENSE_ID)]: DIFFERENT_VALID_LICENSE_TOKEN
+      }
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'licenses')).toMatchObject({
+      status: 'fail',
+      nextAction: expect.any(String)
+    });
+  });
+
+  it('rejects installed package metadata with an unresolved license reference', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      texts: {
+        ...sdk.texts,
+        [join(sdkRoot, 'platforms', 'android-36.1', 'package.xml')]: platformPackageXml('missing-license')
+      }
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'licenses')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
+  });
+
+  it('rejects missing metadata for an installed required platform', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const metadataPath = join(sdkRoot, 'platforms', 'android-36.1', 'package.xml');
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      paths: sdk.paths?.filter((path) => path !== metadataPath)
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'licenses')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
+  });
+
+  it('rejects missing package metadata when required build-tools is installed', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const metadataPath = join(sdkRoot, 'build-tools', '36.0.0', 'package.xml');
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      paths: sdk.paths?.filter((path) => path !== metadataPath)
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'buildTools')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
+    expect(check(result.report, 'licenses')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
   });
 
   it('rejects malformed Android SDK license tokens', async () => {
@@ -385,7 +514,7 @@ describe('Android environment doctor', () => {
       env: { ANDROID_HOME: sdkRoot },
       texts: {
         ...sdk.texts,
-        [join(sdkRoot, 'licenses', 'android-sdk-preview-license')]: '\n'
+        [join(sdkRoot, 'licenses', ANDROID_SDK_LICENSE_ID)]: '\n'
       }
     });
 
