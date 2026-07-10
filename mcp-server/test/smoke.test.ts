@@ -188,7 +188,7 @@ describe('MCP server bootstrap', () => {
       );
 
       expect(result.ok).toBe(false);
-      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.classification).toBe('ARTIFACT_EXISTS');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
       expect(readFileSync(outputPath, 'utf8')).toBe('existing');
     } finally {
@@ -210,7 +210,7 @@ describe('MCP server bootstrap', () => {
       );
 
       expect(result.ok).toBe(false);
-      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.classification).toBe('ARTIFACT_EXISTS');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
       expect(readFileSync(outputPath, 'utf8')).toBe('<existing />');
     } finally {
@@ -233,7 +233,7 @@ describe('MCP server bootstrap', () => {
       );
 
       expect(result.ok).toBe(false);
-      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.classification).toBe('ARTIFACT_EXISTS');
       expect(result.stderrTail).toContain('Refusing to overwrite existing artifact');
       expect(readFileSync(outputPath, 'utf8')).toBe('existing');
     } finally {
@@ -357,7 +357,7 @@ describe('MCP server bootstrap', () => {
       );
 
       expect(result.ok).toBe(false);
-      expect(result.classification).toBe('COMMAND_FAILED');
+      expect(result.classification).toBe('ARTIFACT_EXISTS');
       expect(readFileSync(outputPath, 'utf8')).toBe('external');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

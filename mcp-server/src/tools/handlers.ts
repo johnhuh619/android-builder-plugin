@@ -1,23 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import {
-  constants,
-  copyFileSync,
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-  type WriteStream
-} from 'node:fs';
-import { dirname } from 'node:path';
+import { createWriteStream, readFileSync, type WriteStream } from 'node:fs';
 import { adb, listDevices, parseAdbDevices, resolveAdbExecutable } from '../android/adb.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
 import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
+import {
+  prepareArtifactFile,
+  promoteArtifact,
+  removeArtifactBestEffort,
+  temporarySibling,
+  writeTextArtifact
+} from '../shared/artifact.js';
 import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure } from '../shared/result.js';
 
@@ -88,73 +84,8 @@ export function gradleTaskForModule(module: string | undefined, task: string): s
   return projectPath ? `:${projectPath}:${task}` : task;
 }
 
-function artifactWriteFailure(command: string, outputPath: string, message: string) {
-  return fail('COMMAND_FAILED', command, null, '', message, [
-    `Choose a new artifact outputPath under a writable directory: ${outputPath}`,
-    'This tool refuses to overwrite existing artifact files.'
-  ]);
-}
-
-function prepareArtifactOutputPath(command: string, outputPath: string) {
-  if (outputPath.trim().length === 0) {
-    return artifactWriteFailure(command, outputPath, 'Artifact outputPath must not be empty.');
-  }
-
-  if (existsSync(outputPath)) {
-    return artifactWriteFailure(command, outputPath, `Refusing to overwrite existing artifact: ${outputPath}`);
-  }
-
-  try {
-    mkdirSync(dirname(outputPath), { recursive: true });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return artifactWriteFailure(command, outputPath, message);
-  }
-
-  if (existsSync(outputPath)) {
-    return artifactWriteFailure(command, outputPath, `Refusing to overwrite existing artifact: ${outputPath}`);
-  }
-
-  return ok({ path: outputPath });
-}
-
-function tempArtifactPath(outputPath: string): string {
-  const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  return `${outputPath}.tmp-${suffix}`;
-}
-
-function removeTempArtifact(path: string): void {
-  try {
-    rmSync(path, { force: true });
-  } catch {
-    // Best effort cleanup only; the caller still reports the primary failure.
-  }
-}
-
-function copyTempArtifact(command: string, tempPath: string, outputPath: string) {
-  try {
-    copyFileSync(tempPath, outputPath, constants.COPYFILE_EXCL);
-    return ok({ path: outputPath });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return artifactWriteFailure(command, outputPath, message);
-  } finally {
-    removeTempArtifact(tempPath);
-  }
-}
-
-function writeTextArtifact(command: string, outputPath: string, content: string) {
-  try {
-    writeFileSync(outputPath, content, { encoding: 'utf8', flag: 'wx' });
-    return ok({ path: outputPath });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return artifactWriteFailure(command, outputPath, message);
-  }
-}
-
 async function createExclusiveOutputStream(command: string, outputPath: string): Promise<WriteStream | Failure> {
-  const output = prepareArtifactOutputPath(command, outputPath);
+  const output = prepareArtifactFile(command, outputPath);
   if (!output.ok) {
     return output;
   }
@@ -167,7 +98,7 @@ async function createExclusiveOutputStream(command: string, outputPath: string):
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     stream.destroy();
-    return artifactWriteFailure(command, outputPath, message);
+    return fail('COMMAND_FAILED', command, null, '', message);
   }
 }
 
@@ -511,7 +442,7 @@ export async function startLogcatSession(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     stream.destroy();
-    removeTempArtifact(input.outputPath);
+    removeArtifactBestEffort(input.outputPath);
     return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', message));
   }
 
@@ -523,7 +454,7 @@ export async function startLogcatSession(
   const startFailure = await waitForLogcatStart(child, session.closed);
   if (startFailure) {
     await session.closed;
-    removeTempArtifact(input.outputPath);
+    removeArtifactBestEffort(input.outputPath);
     return jsonText(startFailure);
   }
 
@@ -589,7 +520,7 @@ export async function handleStopBrowserMirror(input: { sessionId: string }): Pro
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
-  const output = prepareArtifactOutputPath('screenshot', input.outputPath);
+  const output = prepareArtifactFile('screenshot', input.outputPath);
   if (!output.ok) {
     return jsonText(output);
   }
@@ -601,21 +532,21 @@ export async function handleScreenshot(input: { deviceId: string; outputPath: st
   }
 
   try {
-    const tempPath = tempArtifactPath(input.outputPath);
+    const tempPath = temporarySibling(input.outputPath);
     const pull = await adb(['-s', input.deviceId, 'pull', remotePath, tempPath], { timeoutMs: 30_000 });
     if (!pull.ok) {
-      removeTempArtifact(tempPath);
+      removeArtifactBestEffort(tempPath);
       return jsonText(pull);
     }
 
-    return jsonText(copyTempArtifact('screenshot', tempPath, input.outputPath));
+    return jsonText(promoteArtifact('screenshot', tempPath, input.outputPath));
   } finally {
     await removeRemoteArtifact(input.deviceId, remotePath);
   }
 }
 
 export async function handleDumpUiHierarchy(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {
-  const output = prepareArtifactOutputPath('dump ui hierarchy', input.outputPath);
+  const output = prepareArtifactFile('dump ui hierarchy', input.outputPath);
   if (!output.ok) {
     return jsonText(output);
   }

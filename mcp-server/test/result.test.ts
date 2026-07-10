@@ -15,6 +15,12 @@ describe('result helpers', () => {
     expect(result.exitCode).toBe(2);
   });
 
+  it('preserves UI reference stale failures', () => {
+    expect(fail('UI_REFERENCE_STALE', 'tap ui ref', null, '', 'stale').classification).toBe(
+      'UI_REFERENCE_STALE'
+    );
+  });
+
   it('masks secrets in failed command strings', () => {
     const result = fail(
       'COMMAND_FAILED',
