@@ -42,12 +42,12 @@ export function prepareArtifactDirectory(command: string, outputDir: string): Su
   }
 
   try {
-    if (existsSync(outputDir)) {
-      if (!statSync(outputDir).isDirectory() || readdirSync(outputDir).length > 0) {
-        return artifactWriteFailure(command, outputDir, `Refusing to reuse existing artifact: ${outputDir}`, true);
-      }
-    } else {
+    if (!existsSync(outputDir)) {
       mkdirSync(outputDir, { recursive: true });
+    }
+
+    if (!statSync(outputDir).isDirectory() || readdirSync(outputDir).length > 0) {
+      return artifactWriteFailure(command, outputDir, `Refusing to reuse existing artifact: ${outputDir}`, true);
     }
 
     return ok({ path: outputDir });

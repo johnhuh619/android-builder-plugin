@@ -1,7 +1,31 @@
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const directoryCreationRace = vi.hoisted(() => ({
+  outputDir: undefined as string | undefined,
+  beforeMkdir: undefined as ((fs: typeof import('node:fs')) => void) | undefined
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+
+  return {
+    ...fs,
+    mkdirSync: (...args: Parameters<typeof fs.mkdirSync>) => {
+      if (String(args[0]) === directoryCreationRace.outputDir) {
+        const beforeMkdir = directoryCreationRace.beforeMkdir;
+        directoryCreationRace.outputDir = undefined;
+        directoryCreationRace.beforeMkdir = undefined;
+        beforeMkdir?.(fs);
+      }
+
+      return fs.mkdirSync(...args);
+    }
+  };
+});
+
 import {
   prepareArtifactDirectory,
   prepareArtifactFile,
@@ -15,6 +39,9 @@ describe('artifact helpers', () => {
   const temporaryDirectories: string[] = [];
 
   afterEach(() => {
+    directoryCreationRace.outputDir = undefined;
+    directoryCreationRace.beforeMkdir = undefined;
+
     for (const directory of temporaryDirectories.splice(0)) {
       removeArtifactBestEffort(directory);
     }
@@ -61,6 +88,22 @@ describe('artifact helpers', () => {
     expect(prepareArtifactDirectory('compare screenshots', outputDir)).toEqual({ ok: true, path: outputDir });
   });
 
+  it('rejects a directory populated between the existence check and recursive creation', () => {
+    const outputDir = resolve(temporaryDirectory(), 'screenshots');
+    const competingArtifact = resolve(outputDir, 'external.png');
+    directoryCreationRace.outputDir = outputDir;
+    directoryCreationRace.beforeMkdir = (fs) => {
+      fs.mkdirSync(outputDir, { recursive: true });
+      fs.writeFileSync(competingArtifact, 'external', 'utf8');
+    };
+
+    expect(prepareArtifactDirectory('compare screenshots', outputDir)).toMatchObject({
+      ok: false,
+      classification: 'ARTIFACT_EXISTS'
+    });
+    expect(readFileSync(competingArtifact, 'utf8')).toBe('external');
+  });
+
   it('promotes a temporary artifact without overwriting an existing output', () => {
     const directory = temporaryDirectory();
     const outputPath = resolve(directory, 'comparison.json');
@@ -72,6 +115,21 @@ describe('artifact helpers', () => {
     expect(existsSync(temporaryPath)).toBe(false);
   });
 
+  it('refuses to promote over an existing artifact and removes the temporary source', () => {
+    const directory = temporaryDirectory();
+    const outputPath = resolve(directory, 'comparison.json');
+    const temporaryPath = temporarySibling(outputPath);
+    writeFileSync(outputPath, 'existing', 'utf8');
+    writeFileSync(temporaryPath, 'replacement', 'utf8');
+
+    expect(promoteArtifact('compare screenshots', temporaryPath, outputPath)).toMatchObject({
+      ok: false,
+      classification: 'ARTIFACT_EXISTS'
+    });
+    expect(readFileSync(outputPath, 'utf8')).toBe('existing');
+    expect(existsSync(temporaryPath)).toBe(false);
+  });
+
   it('writes a text artifact exclusively', () => {
     const outputPath = resolve(temporaryDirectory(), 'comparison.json');
 
@@ -80,5 +138,16 @@ describe('artifact helpers', () => {
       path: outputPath
     });
     expect(readFileSync(outputPath, 'utf8')).toBe('comparison');
+  });
+
+  it('refuses to overwrite an existing text artifact', () => {
+    const outputPath = resolve(temporaryDirectory(), 'comparison.json');
+    writeFileSync(outputPath, 'existing', 'utf8');
+
+    expect(writeTextArtifact('compare screenshots', outputPath, 'replacement')).toMatchObject({
+      ok: false,
+      classification: 'ARTIFACT_EXISTS'
+    });
+    expect(readFileSync(outputPath, 'utf8')).toBe('existing');
   });
 });
