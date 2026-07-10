@@ -1,6 +1,6 @@
 # Build Android Apps Phase 2.5 Porting Ready Design
 
-Status: Ready for user review
+Status: Approved for implementation
 Date: 2026-07-10
 
 ## Goal
@@ -456,6 +456,8 @@ proves one is required:
 
 ## Decisions
 
+- 2026-07-10: User approved this design and authorized implementation-plan
+  execution without another approval gate.
 - 2026-07-10: Chose a focused Porting Ready phase instead of completing all
   Android equivalents of Build iOS Apps before the first app port.
 - 2026-07-10: Chose cooperative source-side use of Build iOS Apps rather than
