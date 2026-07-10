@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { runAndroidDoctor, type AndroidDoctorDependencies } from '../src/environment/androidDoctor.js';
 import { fail, ok } from '../src/shared/result.js';
 
-const ANDROID_SDK_LICENSE = '8933bad161af4178b1185d1a37fbf41ea5269c55';
-const ANDROID_SDK_PREVIEW_LICENSE = 'd56f5187479451eabf01fb78af6dfcb131a6481e';
+const ANDROID_SDK_LICENSE = '24333f8a63b6825ea9c5514f83c2829b004d1fee';
+const ANDROID_SDK_PREVIEW_LICENSE = '84831b9409646a918e30573bab4c9c91346d8abd';
 
 interface FixtureOptions {
   env?: NodeJS.ProcessEnv;
@@ -13,6 +13,7 @@ interface FixtureOptions {
   directories?: Record<string, string[]>;
   texts?: Record<string, string>;
   javaVersion?: string | null;
+  javacVersion?: string | null;
   gradleVersion?: string | null;
 }
 
@@ -36,6 +37,17 @@ function createFixture(options: FixtureOptions = {}): {
             exitCode: 0 as const,
             stdout: '',
             stderr: `openjdk ${options.javaVersion ?? '21.0.5'} 2024-10-15\n`
+          });
+    }
+
+    if (file === 'javac') {
+      return options.javacVersion === null
+        ? fail('COMMAND_FAILED', 'javac -version', null, '', 'javac: command not found')
+        : ok({
+            command: 'javac -version',
+            exitCode: 0 as const,
+            stdout: `javac ${options.javacVersion ?? options.javaVersion ?? '21.0.5'}\n`,
+            stderr: ''
           });
     }
 
@@ -93,6 +105,21 @@ function completeSdkFixture(root: string): FixtureOptions {
   };
 }
 
+function withoutSdkToolExecutables(root: string): FixtureOptions {
+  const sdk = completeSdkFixture(root);
+  const toolPaths = new Set([
+    join(root, 'platform-tools', 'adb'),
+    join(root, 'emulator', 'emulator'),
+    join(root, 'cmdline-tools', 'latest', 'bin', 'sdkmanager'),
+    join(root, 'cmdline-tools', 'latest', 'bin', 'avdmanager')
+  ]);
+
+  return {
+    ...sdk,
+    paths: sdk.paths?.filter((path) => !toolPaths.has(path))
+  };
+}
+
 function check(report: { checks: Array<{ id: string }> }, id: string) {
   const value = report.checks.find((candidate) => candidate.id === id);
   expect(value, `expected ${id} check`).toBeDefined();
@@ -121,11 +148,73 @@ describe('Android environment doctor', () => {
 
     expect(fixture.calls).toEqual([
       { file: 'java', args: ['-version'], env: fixture.dependencies.env },
+      { file: 'javac', args: ['-version'], env: fixture.dependencies.env },
       { file: 'gradle', args: ['--version'], env: fixture.dependencies.env }
     ]);
     expect(check(result.report, 'java')).toMatchObject({ status: 'pass', version: '21.0.5' });
     expect(check(result.report, 'gradle')).toMatchObject({ status: 'pass', version: '9.1.0' });
     expect(check(result.report, 'sdkRoot')).toMatchObject({ status: 'pass', path: sdkRoot });
+  });
+
+  it('fails Java when a runtime exists without javac', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const fixture = createFixture({
+      ...completeSdkFixture(sdkRoot),
+      env: { ANDROID_HOME: sdkRoot },
+      javaVersion: '21.0.5',
+      javacVersion: null
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'java')).toMatchObject({
+      status: 'fail',
+      version: '21.0.5',
+      nextAction: expect.any(String)
+    });
+  });
+
+  it('fails Java when javac is below the JDK 17 floor', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const fixture = createFixture({
+      ...completeSdkFixture(sdkRoot),
+      env: { ANDROID_HOME: sdkRoot },
+      javaVersion: '21.0.5',
+      javacVersion: '11.0.25'
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'java')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
+  });
+
+  it('fails Java when java and javac major versions are incompatible', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const fixture = createFixture({
+      ...completeSdkFixture(sdkRoot),
+      env: { ANDROID_HOME: sdkRoot },
+      javaVersion: '21.0.5',
+      javacVersion: '17.0.12'
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'java')).toMatchObject({ status: 'fail', nextAction: expect.any(String) });
   });
 
   it('uses ANDROID_HOME ahead of standard SDK roots', async () => {
@@ -141,6 +230,50 @@ describe('Android environment doctor', () => {
     const result = await runAndroidDoctor(undefined, fixture.dependencies);
 
     expect(result).toMatchObject({ ok: true, report: { sdkRoot: androidHome } });
+  });
+
+  it('resolves Android tools from inherited PATH before SDK fallbacks', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const pathDirectory = '/Users/tester/.asdf/shims';
+    const sdk = withoutSdkToolExecutables(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot, PATH: `${pathDirectory}:/usr/bin` },
+      paths: [...(sdk.paths ?? []), ...['adb', 'emulator', 'sdkmanager', 'avdmanager'].map((name) => join(pathDirectory, name))]
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result).toMatchObject({ ok: true, report: { healthy: true } });
+    if (!result.ok) {
+      return;
+    }
+
+    for (const id of ['adb', 'emulator', 'sdkmanager', 'avdmanager']) {
+      expect(check(result.report, id)).toMatchObject({ status: 'pass', path: join(pathDirectory, id) });
+    }
+  });
+
+  it('resolves Android tools from Homebrew bin paths before SDK fallbacks', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const homebrewBin = '/opt/homebrew/bin';
+    const sdk = withoutSdkToolExecutables(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot, PATH: '/usr/bin' },
+      paths: [...(sdk.paths ?? []), ...['adb', 'emulator', 'sdkmanager', 'avdmanager'].map((name) => join(homebrewBin, name))]
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result).toMatchObject({ ok: true, report: { healthy: true } });
+    if (!result.ok) {
+      return;
+    }
+
+    for (const id of ['adb', 'emulator', 'sdkmanager', 'avdmanager']) {
+      expect(check(result.report, id)).toMatchObject({ status: 'pass', path: join(homebrewBin, id) });
+    }
   });
 
   it('falls back to the macOS SDK location when no explicit root is set', async () => {
@@ -194,7 +327,7 @@ describe('Android environment doctor', () => {
     expect(check(result.report, 'androidStudio')).toMatchObject({ status: 'warn' });
   });
 
-  it('reads installed package metadata and accepted license hashes', async () => {
+  it('reads installed package metadata and current accepted license tokens', async () => {
     const sdkRoot = '/env/android-sdk';
     const fixture = createFixture({ ...completeSdkFixture(sdkRoot), env: { ANDROID_HOME: sdkRoot } });
 
@@ -216,5 +349,87 @@ describe('Android environment doctor', () => {
       version: '36.0.0'
     });
     expect(check(result.report, 'licenses')).toMatchObject({ status: 'pass' });
+  });
+
+  it('rejects malformed Android SDK license tokens', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      texts: {
+        ...sdk.texts,
+        [join(sdkRoot, 'licenses', 'android-sdk-license')]: 'accepted-but-not-a-hash',
+        [join(sdkRoot, 'licenses', 'android-sdk-preview-license')]: '84831b94'
+      }
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'licenses')).toMatchObject({
+      status: 'fail',
+      nextAction: expect.any(String)
+    });
+  });
+
+  it('rejects a missing token in a required Android SDK license file', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const sdk = completeSdkFixture(sdkRoot);
+    const fixture = createFixture({
+      ...sdk,
+      env: { ANDROID_HOME: sdkRoot },
+      texts: {
+        ...sdk.texts,
+        [join(sdkRoot, 'licenses', 'android-sdk-preview-license')]: '\n'
+      }
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+
+    expect(check(result.report, 'licenses')).toMatchObject({
+      status: 'fail',
+      nextAction: expect.any(String)
+    });
+  });
+
+  it('returns ENVIRONMENT_INVALID for a malformed explicit SDK root', async () => {
+    const fixture = createFixture();
+
+    const result = await runAndroidDoctor({ sdkRoot: '  \t' }, fixture.dependencies);
+
+    expect(result).toMatchObject({
+      ok: false,
+      classification: 'ENVIRONMENT_INVALID',
+      command: 'android_doctor',
+      nextActions: [expect.any(String)]
+    });
+    expect(fixture.calls).toEqual([]);
+  });
+
+  it('returns ENVIRONMENT_INVALID when an internal filesystem probe throws', async () => {
+    const fixture = createFixture();
+    fixture.dependencies.pathExists = () => {
+      throw new Error('injected probe failure');
+    };
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result).toMatchObject({
+      ok: false,
+      classification: 'ENVIRONMENT_INVALID',
+      command: 'android_doctor',
+      stderrTail: expect.stringContaining('injected probe failure'),
+      nextActions: [expect.any(String)]
+    });
   });
 });

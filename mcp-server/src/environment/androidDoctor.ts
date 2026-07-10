@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { runCommand, type CommandResult } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
@@ -60,10 +60,7 @@ const REQUIRED = {
   buildTools: '36.0.0'
 } as const;
 
-const ANDROID_SDK_LICENSE_HASHES = [
-  '8933bad161af4178b1185d1a37fbf41ea5269c55',
-  'd56f5187479451eabf01fb78af6dfcb131a6481e'
-] as const;
+const REQUIRED_LICENSE_FILES = ['android-sdk-license', 'android-sdk-preview-license'] as const;
 
 function defaultDependencies(): AndroidDoctorDependencies {
   return {
@@ -86,6 +83,10 @@ function check(id: DoctorCheck['id'], status: DoctorStatus, detail: string, opti
 
 function javaVersion(output: string): string | null {
   return output.match(/(?:openjdk|java)(?: version)?\s+"?([^"\s]+)"?/i)?.[1] ?? null;
+}
+
+function javacVersion(output: string): string | null {
+  return output.match(/^javac\s+([^\s]+)$/m)?.[1] ?? null;
 }
 
 function javaMajor(version: string): number | null {
@@ -133,6 +134,20 @@ function resolveSdkRoot(input: AndroidDoctorInput | undefined, dependencies: And
   return candidates.find((candidate) => dependencies.pathExists(candidate)) ?? null;
 }
 
+function commandPathCandidates(command: string, dependencies: AndroidDoctorDependencies): string[] {
+  const commandName = executable(command);
+  const inheritedPathCandidates = (dependencies.env.PATH ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .map((directory) => join(directory, commandName));
+
+  return [
+    ...inheritedPathCandidates,
+    join('/opt/homebrew/bin', commandName),
+    join('/usr/local/bin', commandName)
+  ];
+}
+
 function sdkToolCheck(
   id: 'adb' | 'emulator' | 'sdkmanager' | 'avdmanager',
   sdkRoot: string | null,
@@ -140,14 +155,15 @@ function sdkToolCheck(
   paths: string[],
   nextAction: string
 ): DoctorCheck {
-  if (!sdkRoot) {
-    return check(id, 'fail', 'Android SDK root was not found.', { nextAction });
-  }
-
-  const path = paths.map((relativePath) => join(sdkRoot, relativePath)).find((candidate) => dependencies.pathExists(candidate));
+  const sdkCandidates = sdkRoot ? paths.map((relativePath) => join(sdkRoot, relativePath)) : [];
+  const path = [...commandPathCandidates(id, dependencies), ...sdkCandidates].find((candidate) =>
+    dependencies.pathExists(candidate)
+  );
   return path
     ? check(id, 'pass', `${id} is available.`, { path })
-    : check(id, 'fail', `${id} was not found under ${sdkRoot}.`, { nextAction });
+    : check(id, 'fail', sdkRoot ? `${id} was not found on PATH or under ${sdkRoot}.` : `${id} was not found on PATH.`, {
+        nextAction
+      });
 }
 
 function platformCheck(sdkRoot: string | null, dependencies: AndroidDoctorDependencies): DoctorCheck {
@@ -196,20 +212,18 @@ function licensesCheck(sdkRoot: string | null, dependencies: AndroidDoctorDepend
     });
   }
 
-  const hashes = new Set<string>();
-  for (const file of ['android-sdk-license', 'android-sdk-preview-license']) {
+  const accepted = REQUIRED_LICENSE_FILES.every((file) => {
     const path = join(sdkRoot, 'licenses', file);
-    if (dependencies.pathExists(path)) {
-      for (const hash of dependencies.readText(path).split(/\r?\n/)) {
-        hashes.add(hash.trim());
-      }
+    if (!dependencies.pathExists(path)) {
+      return false;
     }
-  }
 
-  const missing = ANDROID_SDK_LICENSE_HASHES.filter((hash) => !hashes.has(hash));
-  return missing.length === 0
-    ? check('licenses', 'pass', 'Required Android SDK license hashes are accepted.', { path: join(sdkRoot, 'licenses') })
-    : check('licenses', 'fail', 'Required Android SDK license hashes are not accepted.', {
+    return dependencies.readText(path).split(/\r?\n/).some((token) => /^[a-f0-9]{40}$/i.test(token.trim()));
+  });
+
+  return accepted
+    ? check('licenses', 'pass', 'Required Android SDK license files contain accepted tokens.', { path: join(sdkRoot, 'licenses') })
+    : check('licenses', 'fail', 'Required Android SDK license files do not contain accepted tokens.', {
         path: join(sdkRoot, 'licenses'),
         nextAction: 'Run sdkmanager --licenses and accept the required Android SDK licenses.'
       });
@@ -234,16 +248,34 @@ export async function runAndroidDoctor(
     const javaOutput = java.result.ok ? `${java.result.stdout}\n${java.result.stderr}` : '';
     const detectedJavaVersion = javaVersion(javaOutput);
     const detectedJavaMajor = detectedJavaVersion ? javaMajor(detectedJavaVersion) : null;
+    const javac = await runFromPathFirst(dependencies, 'javac', ['-version'], [
+      ...(dependencies.env.JAVA_HOME ? [join(dependencies.env.JAVA_HOME, 'bin', executable('javac'))] : []),
+      join('/opt/homebrew/bin', executable('javac')),
+      join('/usr/local/bin', executable('javac'))
+    ]);
+    const javacOutput = javac.result.ok ? `${javac.result.stdout}\n${javac.result.stderr}` : '';
+    const detectedJavacVersion = javacVersion(javacOutput);
+    const detectedJavacMajor = detectedJavacVersion ? javaMajor(detectedJavacVersion) : null;
+    const hasCompatibleJdk =
+      java.result.ok &&
+      javac.result.ok &&
+      detectedJavaVersion !== null &&
+      detectedJavacVersion !== null &&
+      detectedJavaMajor !== null &&
+      detectedJavacMajor !== null &&
+      detectedJavaMajor >= Number(REQUIRED.java) &&
+      detectedJavacMajor >= Number(REQUIRED.java) &&
+      detectedJavaMajor === detectedJavacMajor;
     const javaCheck =
-      java.result.ok && detectedJavaVersion && detectedJavaMajor !== null && detectedJavaMajor >= Number(REQUIRED.java)
-        ? check('java', 'pass', `Java ${detectedJavaVersion} satisfies the JDK ${REQUIRED.java} minimum.`, {
-            path: java.path,
-            version: detectedJavaVersion
+      hasCompatibleJdk
+        ? check('java', 'pass', `JDK ${detectedJavacVersion} provides compatible java and javac commands.`, {
+            path: javac.path,
+            version: detectedJavacVersion
           })
-        : check('java', 'fail', 'A compatible Java runtime (JDK 17 or later) was not found.', {
-            path: java.path,
-            version: detectedJavaVersion ?? undefined,
-            nextAction: 'Install JDK 17 or later and make java available on PATH.'
+        : check('java', 'fail', 'A compatible JDK with matching java and javac commands (version 17 or later) was not found.', {
+            path: javac.result.ok ? javac.path : java.path,
+            version: detectedJavacVersion ?? detectedJavaVersion ?? undefined,
+            nextAction: 'Install JDK 17 or later and make matching java and javac commands available on PATH.'
           });
 
     const gradle = await runFromPathFirst(dependencies, 'gradle', ['--version'], [
