@@ -56,6 +56,24 @@ describe('session defaults', () => {
     }
   });
 
+  it.each(['../outside', 'artifacts/../../outside'])(
+    'rejects relative output directories that escape the Gradle root: %s',
+    async (outputDir) => {
+      const result = await validateSessionDefaults({ cwd: '/repo', outputDir }, dependencies());
+
+      expect(result).toMatchObject({ ok: false, classification: 'SESSION_INVALID' });
+    }
+  );
+
+  it('allows an explicitly absolute output directory', async () => {
+    const result = await validateSessionDefaults({ cwd: '/repo', outputDir: '/outside' }, dependencies());
+
+    expect(result).toEqual({
+      ok: true,
+      defaults: { cwd: '/repo', variant: 'debug', outputDir: '/outside' }
+    });
+  });
+
   it('fails validation for an unknown Android module', async () => {
     const result = await validateSessionDefaults({ cwd: '/repo', module: 'missing' }, dependencies());
 

@@ -72,9 +72,9 @@ function parseProperties(contents: string): Record<string, string> {
 
 function apiLevel(...values: Array<string | undefined>): number | null {
   for (const value of values) {
-    const match = value?.match(/android-(\d+)/i);
+    const match = value?.match(/android-(\d+(?:\.\d+)?)/i);
     if (match) {
-      return Number.parseInt(match[1] ?? '', 10);
+      return Number(match[1]);
     }
   }
 

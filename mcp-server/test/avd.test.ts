@@ -90,4 +90,33 @@ describe('AVD discovery', () => {
     });
     expect(fixture.calls).toEqual([{ file: join('/Android/sdk', 'emulator', 'emulator'), args: ['-list-avds'] }]);
   });
+
+  it('preserves decimal Android API levels from AVD metadata', async () => {
+    const homeDir = '/Users/tester';
+    const avdPath = join(homeDir, '.android', 'avd', 'Phase2_API_36.avd');
+    const fixture = createFixture({
+      avdNames: 'Phase2_API_36\n',
+      paths: [
+        '/Android/sdk',
+        join('/Android/sdk', 'emulator', 'emulator'),
+        join(homeDir, '.android', 'avd', 'Phase2_API_36.ini'),
+        join(avdPath, 'config.ini')
+      ],
+      texts: {
+        [join(homeDir, '.android', 'avd', 'Phase2_API_36.ini')]: `path=${avdPath}\ntarget=android-36.1`,
+        [join(avdPath, 'config.ini')]: [
+          'abi.type=arm64-v8a',
+          'hw.device.name=Pixel 9',
+          'image.sysdir.1=system-images/android-36.1/google_apis/arm64-v8a/'
+        ].join('\n')
+      }
+    });
+
+    const result = await listAvds(fixture.dependencies);
+
+    expect(result).toMatchObject({
+      ok: true,
+      avds: [{ name: 'Phase2_API_36', target: 'android-36.1', apiLevel: 36.1 }]
+    });
+  });
 });

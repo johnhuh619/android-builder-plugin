@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { AdbDevice } from '../android/adb.js';
 import type { AvdInfo } from '../android/avd.js';
 import { detectProject } from '../project/gradle.js';
@@ -84,10 +84,24 @@ export async function validateSessionDefaults(
   }
 
   if (input.outputDir) {
-    if (!isAbsolute(input.outputDir) && !projectRoot) {
+    const absoluteOutputDir = isAbsolute(input.outputDir);
+    if (!absoluteOutputDir && !projectRoot) {
       return sessionFailure('A relative outputDir requires a project cwd.');
     }
-    defaults.outputDir = isAbsolute(input.outputDir) ? input.outputDir : resolve(projectRoot!, input.outputDir);
+
+    const outputDir = absoluteOutputDir ? input.outputDir : resolve(projectRoot!, input.outputDir);
+    if (!absoluteOutputDir) {
+      const relativeOutputDir = relative(projectRoot!, outputDir);
+      if (
+        relativeOutputDir === '..' ||
+        relativeOutputDir.startsWith(`..${sep}`) ||
+        isAbsolute(relativeOutputDir)
+      ) {
+        return sessionFailure('A relative outputDir must resolve inside the detected Gradle root.');
+      }
+    }
+
+    defaults.outputDir = outputDir;
   }
 
   const devices = input.deviceId ? await dependencies.listDevices() : undefined;
