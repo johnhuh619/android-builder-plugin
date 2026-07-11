@@ -321,11 +321,13 @@ function isUnlockedInteractiveWindow(stdout: string): boolean {
   const lockscreenHidden =
     /mShowingLockscreen=false/.test(stdout) ||
     /isStatusBarKeyguard=false/.test(stdout) ||
-    /mKeyguardShowing=false/.test(stdout);
+    /mKeyguardShowing=false/.test(stdout) ||
+    /isKeyguardShowing=false/.test(stdout);
   const lockscreenVisible =
     /mShowingLockscreen=true/.test(stdout) ||
     /isStatusBarKeyguard=true/.test(stdout) ||
-    /mKeyguardShowing=true/.test(stdout);
+    /mKeyguardShowing=true/.test(stdout) ||
+    /isKeyguardShowing=true/.test(stdout);
   const dreamHidden =
     /mDreamingLockscreen=false/.test(stdout) ||
     /mShowingDream=false/.test(stdout);

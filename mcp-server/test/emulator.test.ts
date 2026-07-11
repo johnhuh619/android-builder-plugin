@@ -302,6 +302,24 @@ describe('owned emulator lifecycle', () => {
     });
   });
 
+  it('rejects contradictory Android 36.1 keyguard monitor output', async () => {
+    const { dependencies } = fixture({
+      devices: [[{ id: 'emulator-5554', state: 'device', isEmulator: true, details: {} }]],
+      adbResponses: [
+        command('Pixel_API_35\nOK\n'),
+        command('1\n'),
+        command('package:/system/framework/framework-res.apk\n'),
+        command('isKeyguardShowing=true\nisKeyguardShowing=false\nmShowingDream=false\nmAwake=true\n')
+      ]
+    });
+
+    await expect(getEmulatorStatus({ avdName: PIXEL.name }, dependencies)).resolves.toMatchObject({
+      ok: true,
+      state: 'starting',
+      unlocked: false
+    });
+  });
+
   it.each([
     [
       'classic policy output',
@@ -314,6 +332,10 @@ describe('owned emulator lifecycle', () => {
     [
       'status-bar keyguard output',
       'isStatusBarKeyguard=false\nmShowingDream=false\nmInteractive=true\n'
+    ],
+    [
+      'Android 36.1 keyguard monitor output',
+      'isKeyguardShowing=false\nmShowingDream=false\nmDreamingLockscreen=false\nmAwake=true\n'
     ]
   ])('accepts an unlocked interactive window fixture: %s', async (_description, windowOutput) => {
     const { dependencies } = fixture({
