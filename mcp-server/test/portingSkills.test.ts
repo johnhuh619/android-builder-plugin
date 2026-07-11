@@ -249,4 +249,17 @@ describe('lean porting skills', () => {
     }
     expectReferenceLinksToExist('android-compose-view-refactor');
   });
+
+  it('keeps Liquid Glass conditional and provides a tonal fallback', () => {
+    const skill = readSkill('android-liquid-glass-porting');
+    for (const term of [
+      'glassEffect', 'GlassEffectContainer', 'explicitly requests',
+      'GlassSurface', 'GlassGroup', 'GlassButton', 'TonalFallback',
+      'reduced motion', 'SF Symbols'
+    ]) {
+      expect(skill).toContain(term);
+    }
+    expect(skill).toContain('return to `android-compose-ui-patterns`');
+    expectReferenceLinksToExist('android-liquid-glass-porting');
+  });
 });
