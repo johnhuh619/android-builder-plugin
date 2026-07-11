@@ -3,7 +3,7 @@
 Keep the app-facing API stable and select the renderer internally. The declarations below are the required app-owned contract; the three composable signatures are the complete public call-site boundary, and implementation bodies are omitted.
 
 ```kotlin
-enum class GlassRenderingTier { Agsl, RenderEffect, TonalFallback }
+internal enum class GlassRenderingTier { Agsl, RenderEffect, TonalFallback }
 
 @Composable
 fun GlassSurface(
@@ -25,6 +25,8 @@ fun GlassButton(
     content: @Composable RowScope.() -> Unit,
 )
 ```
+
+`GlassRenderingTier` stays internal because renderer capability is an implementation detail, not a product call-site decision. Tier reporting remains debug/test-private so verification can diagnose selection and fallback decisions without making renderer policy a product dependency.
 
 Do not add a tier, shader, blur radius, captured bitmap, platform effect, or Apple API type to the public composable parameters. Keep source tint in app-owned semantic tokens and morph identity in ordinary Compose state/keys so all three tiers render through the same calls.
 

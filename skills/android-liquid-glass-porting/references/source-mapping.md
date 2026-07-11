@@ -4,7 +4,7 @@ Use this reference only after the root activation gate passes. Record source int
 
 ## Evidence Before Rendering
 
-Inspect source code and named runtime evidence together. Record the exact view or control, its non-glass hierarchy, shape, visual priority, interaction, transition state, and background. An ordinary translucent material, blur, highlight, or glass-like screenshot without confirmed Liquid Glass evidence is not activation; return that work to `android-compose-ui-patterns`.
+Inspect source code and named runtime evidence together. Record the exact view or control, its non-glass hierarchy, shape, visual priority, interaction, transition state, and background. When code markers are absent but the user explicitly requests Liquid Glass, treat the request as activation evidence. Record the exact requested target boundaries and states before mapping Android wrappers. Use visual evidence to describe those requested targets, and do not return solely because visual evidence is the only available artifact. When neither code markers nor an explicit user request activates the skill, an ordinary translucent material, blur, highlight, or glass-like screenshot is not activation; return that work to `android-compose-ui-patterns`.
 
 | SwiftUI evidence | Source intent to preserve | Stable Android mapping before rendering |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ Inspect source code and named runtime evidence together. Record the exact view o
 For every activated element, record:
 
 - source file/state and the exact activating evidence;
+- explicit user request and its exact requested target boundaries and states when code markers are absent;
 - surface boundary and shape;
 - group membership, merge distance, and separately owned layout spacing;
 - interactive state and ordinary/prominent priority;
@@ -31,7 +32,7 @@ For every activated element, record:
 - the non-glass fallback hierarchy; and
 - source-needed bright, dark, image, or video backgrounds.
 
-Do not invent glass for adjacent cards, rows, sheets, or bars. A `GlassEffectContainer` fragment does not make the whole screen glass. Do not translate `glassEffectID` into a test tag, accessibility label, shader handle, or public tier parameter; it is transition identity.
+Do not silently expand an explicit request to adjacent cards, rows, sheets, or bars. Do not invent glass outside code-confirmed or exact user-requested boundaries. A `GlassEffectContainer` fragment does not make the whole screen glass. Do not translate `glassEffectID` into a test tag, accessibility label, shader handle, or public tier parameter; it is transition identity.
 
 ## Handoff
 

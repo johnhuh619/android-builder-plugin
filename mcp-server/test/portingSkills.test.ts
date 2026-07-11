@@ -262,4 +262,52 @@ describe('lean porting skills', () => {
     expect(skill).toContain('return to `android-compose-ui-patterns`');
     expectReferenceLinksToExist('android-liquid-glass-porting');
   });
+
+  it('preserves explicit Liquid Glass requests through source mapping', () => {
+    const sourceMapping = readSkill(
+      'android-liquid-glass-porting',
+      'references/source-mapping.md'
+    );
+    const evidence = markdownSection(sourceMapping, 'Evidence Before Rendering');
+    const intentRecord = markdownSection(sourceMapping, 'Intent Record');
+
+    expectContractClausesInOrder(evidence, [
+      'When code markers are absent but the user explicitly requests Liquid Glass, treat the request as activation evidence.',
+      'Record the exact requested target boundaries and states before mapping Android wrappers.',
+      'Use visual evidence to describe those requested targets, and do not return solely because visual evidence is the only available artifact.',
+      'When neither code markers nor an explicit user request activates the skill, an ordinary translucent material, blur, highlight, or glass-like screenshot is not activation; return that work to `android-compose-ui-patterns`.'
+    ]);
+    expectContractClauses(intentRecord, [
+      'explicit user request and its exact requested target boundaries and states when code markers are absent;',
+      'Do not silently expand an explicit request to adjacent cards, rows, sheets, or bars.'
+    ]);
+  });
+
+  it('keeps the Liquid Glass rendering tier internal to the public composables', () => {
+    const renderingTiers = readSkill(
+      'android-liquid-glass-porting',
+      'references/rendering-tiers.md'
+    );
+    const contractMatch = renderingTiers.match(/```kotlin\s*\n([\s\S]*?)\n```/);
+
+    expect(contractMatch).not.toBeNull();
+    const contract = contractMatch![1]!;
+    expect(contract).toContain(
+      'internal enum class GlassRenderingTier { Agsl, RenderEffect, TonalFallback }'
+    );
+    const tierValues = contract
+      .match(/enum class GlassRenderingTier\s*\{([^}]+)\}/)![1]!
+      .split(',')
+      .map((value) => value.trim());
+    expect(tierValues).toEqual(['Agsl', 'RenderEffect', 'TonalFallback']);
+    expect([...contract.matchAll(/@Composable\s*\nfun\s+(Glass\w+)\s*\(/g)].map(
+      (match) => match[1]
+    )).toEqual(['GlassSurface', 'GlassGroup', 'GlassButton']);
+    expect(contract.slice(contract.indexOf('@Composable'))).not.toContain('GlassRenderingTier');
+    expectContractClauses(renderingTiers, [
+      'the three composable signatures are the complete public call-site boundary',
+      '`GlassRenderingTier` stays internal because renderer capability is an implementation detail, not a product call-site decision.',
+      'Tier reporting remains debug/test-private so verification can diagnose selection and fallback decisions without making renderer policy a product dependency.'
+    ]);
+  });
 });
