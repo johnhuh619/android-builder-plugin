@@ -2,7 +2,7 @@
 
 ## Lean Porting Core
 
-Build Android Apps is a personal Codex plugin for evidence-backed iOS-to-Android porting and conventional native Android development. It creates or enters Jetpack Compose projects, runs the current Gradle and Android device workflow, and verifies one reviewed vertical slice with initial and interacted runtime evidence.
+Build Android Apps is a personal Codex plugin for evidence-backed iOS-to-Android porting and conventional native Android development. It creates or enters Jetpack Compose projects, runs the current Gradle and Android device workflow, and verifies one reviewed vertical slice with initial and interacted runtime evidence. See the [representative SwiftUI-to-Compose acceptance run](docs/porting/lean-porting-acceptance.md).
 
 When Build iOS Apps is installed, it owns SwiftUI execution and Simulator capture. Without it, the port starts from SwiftUI source plus supplied screenshots and state notes. Build Android Apps owns the Compose target, Gradle, ADB, emulator, Android evidence, and Android-native substitutions. See [Build iOS Apps cooperation](docs/porting/build-ios-apps-cooperation.md).
 
