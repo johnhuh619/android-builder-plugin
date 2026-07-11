@@ -354,6 +354,43 @@ describe('scaffoldComposeApp', () => {
     expect(readFileSync(sourcePath, 'utf8')).toBe('external replacement');
   });
 
+  it('fails closed when a staging source is replaced inside the descriptor read boundary', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const readDescriptor = scaffoldFileSystem.readDescriptor.bind(scaffoldFileSystem);
+    let stagingPath: string | undefined;
+    let replacementIdentity: { dev: bigint; ino: bigint } | undefined;
+    let replaced = false;
+    const run = successfulWrapperRunner((cwd) => {
+      stagingPath = cwd;
+    });
+    const readSpy = vi.spyOn(scaffoldFileSystem, 'readDescriptor').mockImplementation((descriptor) => {
+      const contents = readDescriptor(descriptor);
+      if (!replaced) {
+        replaced = true;
+        const sourcePath = resolve(stagingPath!, '.gitignore');
+        unlinkSync(sourcePath);
+        writeFileSync(sourcePath, 'external during read', { flag: 'wx' });
+        const stats = lstatSync(sourcePath, { bigint: true });
+        replacementIdentity = { dev: stats.dev, ino: stats.ino };
+      }
+      return contents;
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+    readSpy.mockRestore();
+
+    expect(result).toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
+    expect(replaced).toBe(true);
+    expect(existsSync(input.destination)).toBe(false);
+    expect(stagingPath).toBeDefined();
+    expect(stagingEntries(tempDir, input.destination)).toEqual([basename(stagingPath!)]);
+    const sourcePath = resolve(stagingPath!, '.gitignore');
+    const finalStats = lstatSync(sourcePath, { bigint: true });
+    expect({ dev: finalStats.dev, ino: finalStats.ino }).toEqual(replacementIdentity);
+    expect(readFileSync(sourcePath, 'utf8')).toBe('external during read');
+  });
+
   it('rolls back only its own paths when a child appears after the final safety check', async () => {
     const tempDir = createTempDir();
     const input = fixtureInput(tempDir);

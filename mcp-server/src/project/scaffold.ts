@@ -799,6 +799,7 @@ function readOwnedSourceFile(
   }
 
   let descriptor: number | undefined;
+  let source: { contents: Buffer; mode: number } | undefined;
 
   try {
     descriptor = scaffoldFileSystem.openExistingFile(sourcePath);
@@ -822,12 +823,18 @@ function readOwnedSourceFile(
       throw new Error(`Staged scaffold source descriptor changed during materialization: ${sourcePath}`);
     }
 
-    return { contents, mode: Number(metadata.mode & 0o777n) };
+    source = { contents, mode: Number(metadata.mode & 0o777n) };
   } finally {
     if (descriptor !== undefined) {
       scaffoldFileSystem.closeDescriptor(descriptor);
     }
   }
+
+  if (!source || !matchesOwnedPath(registeredSource)) {
+    throw new Error(`Staged scaffold source identity changed after descriptor read: ${sourcePath}`);
+  }
+
+  return source;
 }
 
 function materializeScaffoldFiles(
