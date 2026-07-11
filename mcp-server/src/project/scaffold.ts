@@ -1,18 +1,15 @@
 import {
-  chmodSync,
-  linkSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   rmdirSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync
+  unlinkSync
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { temporarySibling, removeArtifactBestEffort } from '../shared/artifact.js';
 import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
+import { scaffoldFileSystem } from './scaffoldFs.js';
 
 export interface ScaffoldComposeAppInput {
   destination: string;
@@ -144,18 +141,13 @@ function validateInput(input: ScaffoldComposeAppInput): Failure | null {
 
 interface DestinationInspection {
   exists: boolean;
+  identity?: { dev: bigint; ino: bigint };
   failure: Failure | null;
-}
-
-interface ScaffoldMaterializationHooks {
-  beforeFileMaterialization?: (relativePath: string, outputPath: string) => void;
-  afterFileMaterialization?: (relativePath: string, outputPath: string) => void;
-  afterDirectoryMaterialization?: (relativePath: string, outputPath: string) => void;
 }
 
 function inspectDestination(destination: string): DestinationInspection {
   try {
-    const stats = lstatSync(destination);
+    const stats = lstatSync(destination, { bigint: true });
     if (stats.isSymbolicLink()) {
       return {
         exists: true,
@@ -168,6 +160,7 @@ function inspectDestination(destination: string): DestinationInspection {
         failure: destinationFailure(destination, `Refusing to overwrite non-empty destination: ${destination}`)
       };
     }
+    return { exists: true, identity: { dev: stats.dev, ino: stats.ino }, failure: null };
   } catch (error) {
     if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
       return { exists: false, failure: null };
@@ -176,7 +169,6 @@ function inspectDestination(destination: string): DestinationInspection {
     return { exists: true, failure: destinationFailure(destination, message) };
   }
 
-  return { exists: true, failure: null };
 }
 
 function humanizeProjectName(projectName: string): string {
@@ -189,10 +181,43 @@ function expectedFiles(packagePath: string, projectName: string): string[] {
   ).sort();
 }
 
-function writeTemplate(root: string, path: string, contents: string): void {
+function writeTemplate(
+  root: string,
+  path: string,
+  contents: string,
+  recordOwnership: (ownedPath: OwnedPath) => void
+): void {
   const outputPath = join(root, path);
-  mkdirSync(dirname(outputPath), { recursive: true });
-  writeFileSync(outputPath, contents, { encoding: 'utf8', flag: 'wx' });
+  let descriptor: number | undefined;
+  let ownedFile: OwnedPath | undefined;
+
+  try {
+    descriptor = scaffoldFileSystem.openExclusiveFile(outputPath, 0o666);
+    const descriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    ownedFile = {
+      path: outputPath,
+      dev: descriptorIdentity.dev,
+      ino: descriptorIdentity.ino,
+      kind: 'file'
+    };
+    recordOwnership(ownedFile);
+    scaffoldFileSystem.writeDescriptor(descriptor, Buffer.from(contents, 'utf8'));
+    const finalDescriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    if (
+      finalDescriptorIdentity.dev !== ownedFile.dev ||
+      finalDescriptorIdentity.ino !== ownedFile.ino
+    ) {
+      throw collisionError(`Template descriptor changed identity during generation: ${path}`);
+    }
+  } finally {
+    if (descriptor !== undefined) {
+      scaffoldFileSystem.closeDescriptor(descriptor);
+    }
+  }
+
+  if (!ownedFile || !matchesOwnedPath(ownedFile)) {
+    throw collisionError(`Template file changed identity during generation: ${path}`);
+  }
 }
 
 function catalogContents(): string {
@@ -399,7 +424,6 @@ class ${projectName}UnitTest {
 function instrumentedTestContents(packageName: string, projectName: string): string {
   return `package ${packageName}
 
-import androidx.compose.ui.test.assertExists
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -426,17 +450,26 @@ class ${projectName}InstrumentedTest {
 `;
 }
 
-function generateTemplates(root: string, input: ScaffoldComposeAppInput, packageName: string): void {
+function generateTemplates(
+  root: string,
+  input: ScaffoldComposeAppInput,
+  packageName: string,
+  recordOwnership: (ownedPath: OwnedPath) => void,
+  assertOwnership: () => void
+): void {
   const packagePath = packageName.split('.').join('/');
   const title = humanizeProjectName(input.projectName);
+  const write = (path: string, contents: string): void => {
+    assertOwnership();
+    writeTemplate(root, path, contents, recordOwnership);
+    assertOwnership();
+  };
 
-  writeTemplate(
-    root,
+  write(
     '.gitignore',
     '.gradle/\n.idea/\n*.iml\nlocal.properties\n/build/\n/app/build/\n'
   );
-  writeTemplate(
-    root,
+  write(
     'settings.gradle.kts',
     `pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
 dependencyResolutionManagement {
@@ -447,8 +480,7 @@ rootProject.name = "${input.projectName}"
 include(":app")
 `
   );
-  writeTemplate(
-    root,
+  write(
     'build.gradle.kts',
     `plugins {
     alias(libs.plugins.android.application) apply false
@@ -456,15 +488,13 @@ include(":app")
 }
 `
   );
-  writeTemplate(
-    root,
+  write(
     'gradle.properties',
     'org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nkotlin.code.style=official\n'
   );
-  writeTemplate(root, 'gradle/libs.versions.toml', catalogContents());
-  writeTemplate(root, 'app/build.gradle.kts', appBuildContents(input.applicationId, packageName));
-  writeTemplate(
-    root,
+  write('gradle/libs.versions.toml', catalogContents());
+  write('app/build.gradle.kts', appBuildContents(input.applicationId, packageName));
+  write(
     'app/src/main/AndroidManifest.xml',
     `<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="@string/app_name" android:theme="@style/Theme.${input.projectName}">
@@ -478,29 +508,24 @@ include(":app")
 </manifest>
 `
   );
-  writeTemplate(
-    root,
+  write(
     'app/src/main/res/values/strings.xml',
     `<resources>\n    <string name="app_name">${title}</string>\n</resources>\n`
   );
-  writeTemplate(
-    root,
+  write(
     'app/src/main/res/values/themes.xml',
     `<resources>\n    <style name="Theme.${input.projectName}" parent="android:style/Theme.Material.Light.NoActionBar" />\n</resources>\n`
   );
-  writeTemplate(root, `app/src/main/java/${packagePath}/MainActivity.kt`, mainActivityContents(packageName, input.projectName));
-  writeTemplate(
-    root,
+  write(`app/src/main/java/${packagePath}/MainActivity.kt`, mainActivityContents(packageName, input.projectName));
+  write(
     `app/src/main/java/${packagePath}/ui/theme/Theme.kt`,
     themeContents(packageName, input.projectName)
   );
-  writeTemplate(
-    root,
+  write(
     `app/src/test/java/${packagePath}/${input.projectName}UnitTest.kt`,
     unitTestContents(packageName, input.projectName)
   );
-  writeTemplate(
-    root,
+  write(
     `app/src/androidTest/java/${packagePath}/${input.projectName}InstrumentedTest.kt`,
     instrumentedTestContents(packageName, input.projectName)
   );
@@ -537,6 +562,16 @@ function expectedTreeEntries(files: string[]): string[] {
   return [...entries].sort();
 }
 
+function expectedDirectories(files: string[]): string[] {
+  return expectedTreeEntries(files)
+    .filter((entry) => entry.endsWith('/'))
+    .map((entry) => entry.slice(0, -1))
+    .sort((left, right) => {
+      const depthDifference = left.split('/').length - right.split('/').length;
+      return depthDifference !== 0 ? depthDifference : left.localeCompare(right);
+    });
+}
+
 function listTreeEntries(root: string): string[] {
   const entries: string[] = [];
 
@@ -565,8 +600,28 @@ interface OwnedPath {
 }
 
 function captureOwnedPath(path: string, kind: OwnedPath['kind']): OwnedPath {
-  const stats = lstatSync(path, { bigint: true });
-  return { path, dev: stats.dev, ino: stats.ino, kind };
+  const identity = scaffoldFileSystem.capturePathIdentity(path);
+  return { path, dev: identity.dev, ino: identity.ino, kind };
+}
+
+function createOwnedDirectory(path: string, ownedPaths: OwnedPath[]): OwnedPath {
+  const identity = scaffoldFileSystem.createOwnedDirectory(path);
+  const ownedDirectory: OwnedPath = {
+    path,
+    dev: identity.dev,
+    ino: identity.ino,
+    kind: 'directory'
+  };
+  ownedPaths.push(ownedDirectory);
+  const observedDirectory = captureOwnedPath(path, 'directory');
+  if (
+    observedDirectory.dev !== ownedDirectory.dev ||
+    observedDirectory.ino !== ownedDirectory.ino ||
+    !matchesOwnedPath(ownedDirectory)
+  ) {
+    throw collisionError(`Directory identity changed immediately after creation: ${path}`);
+  }
+  return ownedDirectory;
 }
 
 function matchesOwnedPath(ownedPath: OwnedPath): boolean {
@@ -597,15 +652,136 @@ function rollbackOwnedPaths(ownedPaths: OwnedPath[]): void {
   }
 }
 
+function trackKnownStagingFiles(
+  staging: string,
+  files: string[],
+  ownedPaths: OwnedPath[],
+  trackedPaths: Set<string>
+): void {
+  for (const file of files) {
+    const path = join(staging, file);
+    if (trackedPaths.has(path)) {
+      continue;
+    }
+
+    try {
+      const stats = lstatSync(path, { bigint: true });
+      if (!stats.isSymbolicLink() && stats.isFile()) {
+        ownedPaths.push({ path, dev: stats.dev, ino: stats.ino, kind: 'file' });
+        trackedPaths.add(path);
+      }
+    } catch {
+      // Missing or uncertain paths are deliberately not adopted for cleanup.
+    }
+  }
+}
+
+function removeOwnedTreeBestEffort(root: OwnedPath, ownershipBoundary: OwnedPath): void {
+  const removeEntry = (ownedPath: OwnedPath): void => {
+    if (!matchesOwnedPath(ownershipBoundary) || !matchesOwnedPath(ownedPath)) {
+      return;
+    }
+
+    try {
+      const stats = lstatSync(ownedPath.path, { bigint: true });
+      if (stats.isSymbolicLink()) {
+        return;
+      }
+
+      if (stats.isDirectory()) {
+        for (const entry of readdirSync(ownedPath.path)) {
+          if (!matchesOwnedPath(ownershipBoundary) || !matchesOwnedPath(ownedPath)) {
+            return;
+          }
+          const childPath = join(ownedPath.path, entry);
+          const childStats = lstatSync(childPath, { bigint: true });
+          if (childStats.isSymbolicLink()) {
+            continue;
+          }
+          removeEntry({
+            path: childPath,
+            dev: childStats.dev,
+            ino: childStats.ino,
+            kind: childStats.isDirectory() ? 'directory' : 'file'
+          });
+        }
+
+        if (matchesOwnedPath(ownershipBoundary) && matchesOwnedPath(ownedPath)) {
+          rmdirSync(ownedPath.path);
+        }
+        return;
+      }
+
+      if (
+        stats.isFile() &&
+        ownedPath.kind === 'file' &&
+        matchesOwnedPath(ownershipBoundary) &&
+        matchesOwnedPath(ownedPath)
+      ) {
+        unlinkSync(ownedPath.path);
+      }
+    } catch {
+      // Best effort only. Preserve anything whose identity or contents are uncertain.
+    }
+  };
+
+  if (root.kind === 'directory') {
+    removeEntry(root);
+  }
+}
+
 function collisionError(message: string): NodeJS.ErrnoException {
   const error = new Error(message) as NodeJS.ErrnoException;
   error.code = 'EEXIST';
   return error;
 }
 
-function assertMaterializationIdentities(rootIdentity: OwnedPath, ownedPaths: OwnedPath[]): void {
+function assertOwnedPathIdentities(
+  rootIdentity: OwnedPath,
+  ownedPaths: OwnedPath[],
+  message: string
+): void {
   if (!matchesOwnedPath(rootIdentity) || !ownedPaths.every(matchesOwnedPath)) {
-    throw collisionError('A scaffold path changed identity while it was being materialized.');
+    throw collisionError(message);
+  }
+}
+
+function assertMaterializationIdentities(rootIdentity: OwnedPath, ownedPaths: OwnedPath[]): void {
+  assertOwnedPathIdentities(
+    rootIdentity,
+    ownedPaths,
+    'A scaffold path changed identity while it was being materialized.'
+  );
+}
+
+function setOwnedFileMode(ownedFile: OwnedPath, mode: number): void {
+  let descriptor: number | undefined;
+
+  try {
+    descriptor = scaffoldFileSystem.openExistingFile(ownedFile.path);
+    const descriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    if (
+      descriptorIdentity.dev !== ownedFile.dev ||
+      descriptorIdentity.ino !== ownedFile.ino
+    ) {
+      throw collisionError(`Owned file changed before mode update: ${ownedFile.path}`);
+    }
+    scaffoldFileSystem.preserveMode(descriptor, mode);
+    const finalDescriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    if (
+      finalDescriptorIdentity.dev !== ownedFile.dev ||
+      finalDescriptorIdentity.ino !== ownedFile.ino
+    ) {
+      throw collisionError(`Owned file changed during mode update: ${ownedFile.path}`);
+    }
+  } finally {
+    if (descriptor !== undefined) {
+      scaffoldFileSystem.closeDescriptor(descriptor);
+    }
+  }
+
+  if (!matchesOwnedPath(ownedFile)) {
+    throw collisionError(`Owned file changed after mode update: ${ownedFile.path}`);
   }
 }
 
@@ -614,7 +790,7 @@ function materializeScaffoldFiles(
   destination: string,
   files: string[],
   destinationExisted: boolean,
-  hooks: ScaffoldMaterializationHooks
+  expectedRootIdentity?: { dev: bigint; ino: bigint }
 ): Failure | null {
   const createdDirectories = new Set<string>();
   const ownedPaths: OwnedPath[] = [];
@@ -622,15 +798,20 @@ function materializeScaffoldFiles(
 
   try {
     if (!destinationExisted) {
-      mkdirSync(destination);
-      rootIdentity = captureOwnedPath(destination, 'directory');
-      ownedPaths.push(rootIdentity);
+      rootIdentity = createOwnedDirectory(destination, ownedPaths);
     } else {
       const rootStats = lstatSync(destination);
       if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
         throw collisionError(`Destination changed before scaffold materialization: ${destination}`);
       }
       rootIdentity = captureOwnedPath(destination, 'directory');
+      if (
+        !expectedRootIdentity ||
+        rootIdentity.dev !== expectedRootIdentity.dev ||
+        rootIdentity.ino !== expectedRootIdentity.ino
+      ) {
+        throw collisionError(`Destination identity changed before scaffold materialization: ${destination}`);
+      }
     }
 
     for (const file of [...files].sort()) {
@@ -641,14 +822,8 @@ function materializeScaffoldFiles(
         parent = join(parent, part);
         if (!createdDirectories.has(parent)) {
           assertMaterializationIdentities(rootIdentity, ownedPaths);
-          mkdirSync(parent);
+          const ownedDirectory = createOwnedDirectory(parent, ownedPaths);
           createdDirectories.add(parent);
-          const ownedDirectory = captureOwnedPath(parent, 'directory');
-          ownedPaths.push(ownedDirectory);
-          hooks.afterDirectoryMaterialization?.(
-            relative(destination, parent).split(sep).join('/'),
-            parent
-          );
           assertMaterializationIdentities(rootIdentity, ownedPaths);
         }
       }
@@ -660,17 +835,39 @@ function materializeScaffoldFiles(
       if (!sourceStats.isFile()) {
         throw new Error(`Staged scaffold path is not a regular file: ${file}`);
       }
-      const ownedFile: OwnedPath = {
-        path: outputPath,
-        dev: sourceStats.dev,
-        ino: sourceStats.ino,
-        kind: 'file'
-      };
+      const contents = readFileSync(sourcePath);
+      const mode = Number(sourceStats.mode & 0o777n);
+      let descriptor: number | undefined;
+      let ownedFile: OwnedPath | undefined;
 
-      hooks.beforeFileMaterialization?.(file, outputPath);
-      linkSync(sourcePath, outputPath);
-      ownedPaths.push(ownedFile);
-      hooks.afterFileMaterialization?.(file, outputPath);
+      try {
+        descriptor = scaffoldFileSystem.openExclusiveFile(outputPath, mode);
+        const descriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+        ownedFile = {
+          path: outputPath,
+          dev: descriptorIdentity.dev,
+          ino: descriptorIdentity.ino,
+          kind: 'file'
+        };
+        ownedPaths.push(ownedFile);
+        scaffoldFileSystem.writeDescriptor(descriptor, contents);
+        scaffoldFileSystem.preserveMode(descriptor, mode);
+        const finalDescriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+        if (
+          finalDescriptorIdentity.dev !== ownedFile.dev ||
+          finalDescriptorIdentity.ino !== ownedFile.ino
+        ) {
+          throw collisionError(`Scaffold descriptor changed identity during materialization: ${file}`);
+        }
+      } finally {
+        if (descriptor !== undefined) {
+          scaffoldFileSystem.closeDescriptor(descriptor);
+        }
+      }
+
+      if (!ownedFile) {
+        throw new Error(`Could not establish ownership for scaffold file: ${file}`);
+      }
       if (!matchesOwnedPath(ownedFile)) {
         throw collisionError(`Scaffold file changed identity during materialization: ${file}`);
       }
@@ -697,20 +894,41 @@ function promoteScaffold(
   staging: string,
   destination: string,
   files: string[],
-  hooks: ScaffoldMaterializationHooks
+  initialInspection: DestinationInspection
 ): Failure | null {
   const inspection = inspectDestination(destination);
   if (inspection.failure) {
     return inspection.failure;
   }
+  if (!initialInspection.exists && inspection.exists) {
+    return destinationFailure(destination, `Destination appeared after the initial safety check: ${destination}`);
+  }
+  if (initialInspection.exists) {
+    if (!inspection.exists) {
+      return destinationFailure(destination, `Destination disappeared after the initial safety check: ${destination}`);
+    }
+    if (
+      !initialInspection.identity ||
+      !inspection.identity ||
+      initialInspection.identity.dev !== inspection.identity.dev ||
+      initialInspection.identity.ino !== inspection.identity.ino
+    ) {
+      return destinationFailure(destination, `Destination identity changed after the initial safety check: ${destination}`);
+    }
+  }
 
-  return materializeScaffoldFiles(staging, destination, files, inspection.exists, hooks);
+  return materializeScaffoldFiles(
+    staging,
+    destination,
+    files,
+    inspection.exists,
+    initialInspection.identity
+  );
 }
 
 export async function scaffoldComposeApp(
   input: ScaffoldComposeAppInput,
-  run: ScaffoldCommandRunner = runCommand,
-  hooks: ScaffoldMaterializationHooks = {}
+  run: ScaffoldCommandRunner = runCommand
 ): Promise<Success<{ destination: string; files: string[]; versions: ScaffoldVersions }> | Failure> {
   const validationProblem = validateInput(input);
   if (validationProblem) {
@@ -726,28 +944,108 @@ export async function scaffoldComposeApp(
   const packageName = input.packageName ?? input.applicationId;
   const packagePath = packageName.split('.').join('/');
   const files = expectedFiles(packagePath, input.projectName);
-  const staging = temporarySibling(destination);
+  let stagingPath: string | undefined;
+  let stagingOwnership: OwnedPath | undefined;
+  let gradleCacheOwnership: OwnedPath | undefined;
+  const stagingOwnedPaths: OwnedPath[] = [];
+  const trackedStagingPaths = new Set<string>();
 
   try {
     mkdirSync(dirname(destination), { recursive: true });
-    mkdirSync(staging);
-    generateTemplates(staging, input, packageName);
+    const createdStaging = scaffoldFileSystem.createStagingDirectory(`${destination}.tmp-`);
+    stagingPath = createdStaging.path;
+    stagingOwnership = {
+      path: stagingPath,
+      dev: createdStaging.identity.dev,
+      ino: createdStaging.identity.ino,
+      kind: 'directory'
+    };
+    stagingOwnedPaths.push(stagingOwnership);
+    trackedStagingPaths.add(stagingPath);
+    if (!matchesOwnedPath(stagingOwnership)) {
+      throw collisionError('Staging directory identity changed before scaffold generation.');
+    }
+    for (const directory of expectedDirectories(files)) {
+      assertOwnedPathIdentities(
+        stagingOwnership,
+        stagingOwnedPaths,
+        'Staging directory identity changed during scaffold directory creation.'
+      );
+      const directoryPath = join(stagingPath, directory);
+      createOwnedDirectory(directoryPath, stagingOwnedPaths);
+      trackedStagingPaths.add(directoryPath);
+      assertOwnedPathIdentities(
+        stagingOwnership,
+        stagingOwnedPaths,
+        'Staging directory identity changed during scaffold directory creation.'
+      );
+    }
+    const recordStagingOwnership = (ownedPath: OwnedPath): void => {
+      if (!trackedStagingPaths.has(ownedPath.path)) {
+        stagingOwnedPaths.push(ownedPath);
+        trackedStagingPaths.add(ownedPath.path);
+      }
+    };
+    const assertTemplateOwnership = (): void => {
+      assertOwnedPathIdentities(
+        stagingOwnership!,
+        stagingOwnedPaths,
+        'Staging directory identity changed during template generation.'
+      );
+    };
+    generateTemplates(
+      stagingPath,
+      input,
+      packageName,
+      recordStagingOwnership,
+      assertTemplateOwnership
+    );
+    trackKnownStagingFiles(stagingPath, files, stagingOwnedPaths, trackedStagingPaths);
+    const gradleCachePath = join(stagingPath, '.gradle');
+    assertOwnedPathIdentities(
+      stagingOwnership,
+      stagingOwnedPaths,
+      'Staging directory identity changed before Gradle cache creation.'
+    );
+    gradleCacheOwnership = createOwnedDirectory(gradleCachePath, stagingOwnedPaths);
+    trackedStagingPaths.add(gradleCachePath);
+    assertOwnedPathIdentities(
+      stagingOwnership,
+      stagingOwnedPaths,
+      'Staging directory identity changed during Gradle cache creation.'
+    );
 
     const wrapper = await run(
       'gradle',
       ['wrapper', '--gradle-version', SCAFFOLD_VERSIONS.gradle, '--distribution-type', 'bin'],
-      { cwd: staging, timeoutMs: 120_000, classificationOnFailure: 'GRADLE_BUILD_FAILED' }
+      { cwd: stagingPath, timeoutMs: 120_000, classificationOnFailure: 'GRADLE_BUILD_FAILED' }
+    );
+    if (matchesOwnedPath(stagingOwnership)) {
+      trackKnownStagingFiles(stagingPath, files, stagingOwnedPaths, trackedStagingPaths);
+    }
+    assertOwnedPathIdentities(
+      stagingOwnership,
+      stagingOwnedPaths,
+      'Staging path identity changed while Gradle was running.'
     );
     if (!wrapper.ok) {
       return wrapper;
     }
 
-    rmSync(join(staging, '.gradle'), { recursive: true, force: true });
-    if (process.platform !== 'win32') {
-      chmodSync(join(staging, 'gradlew'), 0o755);
+    removeOwnedTreeBestEffort(gradleCacheOwnership, stagingOwnership);
+    if (!matchesOwnedPath(stagingOwnership)) {
+      throw collisionError('Staging directory identity changed during cache cleanup.');
     }
+    const gradlewPath = join(stagingPath, 'gradlew');
+    const gradlewOwnership = stagingOwnedPaths.find(
+      (ownedPath) => ownedPath.path === gradlewPath && ownedPath.kind === 'file'
+    );
+    if (!gradlewOwnership) {
+      throw collisionError('Generated Gradle wrapper was not an owned regular file.');
+    }
+    setOwnedFileMode(gradlewOwnership, 0o755);
 
-    const actualFiles = listFiles(staging);
+    const actualFiles = listFiles(stagingPath);
     if (JSON.stringify(actualFiles) !== JSON.stringify(files)) {
       return fail(
         'COMMAND_FAILED',
@@ -758,7 +1056,7 @@ export async function scaffoldComposeApp(
       );
     }
 
-    const promotionProblem = promoteScaffold(staging, destination, files, hooks);
+    const promotionProblem = promoteScaffold(stagingPath, destination, files, destinationInspection);
     if (promotionProblem) {
       return promotionProblem;
     }
@@ -768,6 +1066,9 @@ export async function scaffoldComposeApp(
     const message = error instanceof Error ? error.message : String(error);
     return fail('COMMAND_FAILED', COMMAND, null, '', message);
   } finally {
-    removeArtifactBestEffort(staging);
+    if (gradleCacheOwnership && stagingOwnership) {
+      removeOwnedTreeBestEffort(gradleCacheOwnership, stagingOwnership);
+    }
+    rollbackOwnedPaths(stagingOwnedPaths);
   }
 }
