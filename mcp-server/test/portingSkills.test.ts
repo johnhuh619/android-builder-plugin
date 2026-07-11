@@ -48,6 +48,18 @@ function expectContractClauses(markdown: string, clauses: string[]): void {
   }
 }
 
+function expectContractClausesInOrder(markdown: string, clauses: string[]): void {
+  const normalizedMarkdown = normalizeProse(markdown);
+  let cursor = 0;
+
+  for (const clause of clauses) {
+    const normalizedClause = normalizeProse(clause);
+    const index = normalizedMarkdown.indexOf(normalizedClause, cursor);
+    expect(index, `Expected contract clause in order: ${normalizedClause}`).toBeGreaterThanOrEqual(0);
+    cursor = index + normalizedClause.length;
+  }
+}
+
 function textFenceLines(markdown: string): string[] {
   const match = markdown.match(/```text\s*\n([\s\S]*?)\n```/);
   if (!match) {
@@ -150,6 +162,81 @@ describe('lean porting skills', () => {
     }
     expect(skill.split('\n').length).toBeLessThanOrEqual(180);
     expectReferenceLinksToExist('android-compose-ui-patterns');
+  });
+
+  it('rethrows coroutine cancellation before rendering load failures', () => {
+    const restoration = markdownSection(
+      readSkill('android-compose-ui-patterns', 'references/state-navigation.md'),
+      'Restoration And Route Ownership'
+    );
+    const cancellationCatch = restoration.match(
+      /catch \(cancelled: CancellationException\) \{([\s\S]*?)\}\s*catch \(error: Exception\)/
+    );
+
+    expect(cancellationCatch).not.toBeNull();
+    expect(cancellationCatch![1]).toContain('throw cancelled');
+    expect(cancellationCatch![1]).not.toContain('ScreenState');
+    expectContractClauses(restoration, [
+      '`CancellationException` is coroutine control flow: always rethrow it before mapping other failures to renderable error state.'
+    ]);
+  });
+
+  it('separates Media3 user playback intent from actual playback and gating', () => {
+    const media = readSkill('android-compose-ui-patterns', 'references/media3.md');
+
+    expectContractClauses(media, [
+      'enum class PlaybackIntent { Paused, Play }',
+      'val isPlaying: Boolean = false',
+      'val playbackIntent: PlaybackIntent = PlaybackIntent.Paused',
+      'override fun onIsPlayingChanged(isPlaying: Boolean)',
+      'fun requestPlay()',
+      'fun requestPause()',
+      'fun setActivePage(active: Boolean)',
+      'fun setLifecycleStarted(started: Boolean)',
+      'PlaybackIntent.Play && activePage && lifecycleStarted',
+      'A `Ready` phase plus `isPlaying` distinguishes ready/paused from ready/playing.',
+      'Changing the active-page or lifecycle gate never changes `playbackIntent`, so reopening either gate cannot resume content the user paused.'
+    ]);
+    expect(media).not.toContain('player.playWhenReady = active');
+  });
+
+  it('preserves Media3 errors until an intentional load or retry', () => {
+    const media = readSkill('android-compose-ui-patterns', 'references/media3.md');
+    const callbackStart = media.indexOf('override fun onPlaybackStateChanged');
+    const nextCallback = media.indexOf('override fun', callbackStart + 1);
+
+    expect(callbackStart).toBeGreaterThanOrEqual(0);
+    expect(nextCallback).toBeGreaterThan(callbackStart);
+    const playbackStateCallback = media.slice(callbackStart, nextCallback);
+    expect(playbackStateCallback).toContain('current.phase == PlaybackPhase.Error');
+    expect(playbackStateCallback).not.toContain('errorMessage = null');
+    expect(media.match(/errorMessage = null/g)).toHaveLength(1);
+    expectContractClauses(media, [
+      'private fun beginNewLoad()',
+      'fun retry()',
+      'The player error callback is followed by an idle callback; keep `PlaybackPhase.Error` and its message through that sequence. Only `beginNewLoad()` clears the error for an explicit non-empty replacement or retry.'
+    ]);
+  });
+
+  it('replaces Media3 queues safely for empty and indexed inputs', () => {
+    const queue = markdownSection(
+      readSkill('android-compose-ui-patterns', 'references/media3.md'),
+      'Queue And Active Page'
+    );
+
+    expectContractClausesInOrder(queue, [
+      'if (items.isEmpty()) {',
+      'player.clearMediaItems()',
+      'return',
+      'require(startIndex in items.indices)',
+      'val mediaItems = items.map { MediaItem.fromUri(it.uri) }',
+      'player.setMediaItems(mediaItems, startIndex, C.TIME_UNSET)'
+    ]);
+    expectContractClauses(queue, [
+      'An empty replacement calls `clearMediaItems()` and returns without calling indexed `setMediaItems`.',
+      'For a non-empty replacement, reject an out-of-range `startIndex` before changing player or controller state.',
+      'Every valid replacement resets `playbackIntent` to `Paused`, so playback of the new queue always requires a new user play request.'
+    ]);
   });
 
   it('requires behavior-preserving Compose view refactoring', () => {

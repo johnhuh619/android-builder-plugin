@@ -104,6 +104,8 @@ class ExampleViewModel(
             try {
                 val items = repository.loadItems(destination.itemId)
                 _state.value = ScreenState(items = items)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 _state.value = ScreenState(errorMessage = "Unable to load items")
             }
@@ -111,6 +113,8 @@ class ExampleViewModel(
     }
 }
 ```
+
+`CancellationException` is coroutine control flow: always rethrow it before mapping other failures to renderable error state. This keeps replacement loads and `ViewModel` teardown cancellable instead of briefly rendering a failure for work that was intentionally stopped.
 
 Use the project's `ViewModel` factory or dependency-injection convention. Test process restoration for decisions stored in `SavedStateHandle`; test invalid or missing deep-link inputs rather than trusting external route data.
 
