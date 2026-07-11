@@ -1143,9 +1143,8 @@ no Critical or Important finding remains.
 
 - [ ] **Step 1: Invoke completion and plugin workflows**
 
-Invoke `superpowers:verification-before-completion`,
-`superpowers:finishing-a-development-branch`, and `plugin-creator`. Do not mutate
-the manifest or installation before reading their current instructions.
+Invoke `superpowers:verification-before-completion` and `plugin-creator`. Do not
+mutate the manifest or installation before reading their current instructions.
 
 - [ ] **Step 2: Run the complete static gate from locked dependencies**
 
@@ -1187,7 +1186,16 @@ git commit -m "chore: refresh build android apps plugin"
 
 Expected: only the manifest version suffix changes and the commit succeeds.
 
-- [ ] **Step 5: Fast-forward the verified branch into the marketplace source**
+- [ ] **Step 5: Complete the whole-branch review, then fast-forward**
+
+Generate a review package from the branch merge base through the cachebuster
+commit and dispatch the final reviewer using the most capable available model.
+Resolve every Critical and Important finding with one fix agent, rerun covering
+tests, regenerate the package, and obtain a clean re-review.
+
+Only after that review is clean, invoke
+`superpowers:finishing-a-development-branch` and select the already-approved
+local integration path. Then run:
 
 ```bash
 git -C /Users/johnhuh619/plugins/android-builder-plugin status --short
