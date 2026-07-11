@@ -352,6 +352,21 @@ export async function handleListAvds(): Promise<JsonTextContent> {
   return jsonText(await listAvds());
 }
 
+export function resolveEmulatorStatusAvdName(
+  explicitAvdName: string | undefined,
+  storedDefaults: SessionDefaults | null
+): string | undefined {
+  return explicitAvdName ?? storedDefaults?.avdName;
+}
+
+export function emulatorStatusInput(
+  explicitAvdName: string | undefined,
+  storedDefaults: SessionDefaults | null
+): { avdName?: string } {
+  const avdName = resolveEmulatorStatusAvdName(explicitAvdName, storedDefaults);
+  return avdName === undefined ? {} : { avdName };
+}
+
 export async function handleEnsureEmulator(input: {
   avdName: string;
   headless?: boolean;
@@ -361,8 +376,8 @@ export async function handleEnsureEmulator(input: {
   return jsonText(await ensureEmulator(input));
 }
 
-export async function handleGetEmulatorStatus(input: { avdName: string }): Promise<JsonTextContent> {
-  return jsonText(await getEmulatorStatus(input));
+export async function handleGetEmulatorStatus(input: { avdName?: string }): Promise<JsonTextContent> {
+  return jsonText(await getEmulatorStatus(emulatorStatusInput(input.avdName, sessionDefaults.get())));
 }
 
 export async function handleStopEmulator(input: { avdName: string }): Promise<JsonTextContent> {

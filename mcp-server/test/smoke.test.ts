@@ -24,6 +24,8 @@ import {
   handleStopLogcat,
   handleTapElement,
   jsonText,
+  emulatorStatusInput,
+  resolveEmulatorStatusAvdName,
   startLogcatSession
 } from '../src/tools/handlers.js';
 
@@ -83,6 +85,37 @@ describe('MCP server bootstrap', () => {
       ].sort()
     );
     expect(Object.keys(server._registeredTools)).toHaveLength(38);
+  });
+
+  it('enforces explicit nonblank AVD names while status may use defaults', () => {
+    const server = createServer() as unknown as {
+      _registeredTools: Record<string, { inputSchema: { safeParse(input: unknown): { success: boolean } } }>;
+    };
+    const tools = server._registeredTools;
+
+    expect(tools.ensure_emulator!.inputSchema.safeParse({ avdName: '   ' }).success).toBe(false);
+    expect(tools.stop_emulator!.inputSchema.safeParse({ avdName: '   ' }).success).toBe(false);
+    expect(
+      tools.wipe_emulator!.inputSchema.safeParse({ avdName: '   ', confirmation: 'WIPE:   ' }).success
+    ).toBe(false);
+    expect(tools.get_emulator_status!.inputSchema.safeParse({}).success).toBe(true);
+    expect(tools.get_emulator_status!.inputSchema.safeParse({ avdName: '   ' }).success).toBe(false);
+  });
+
+  it('resolves emulator status AVD from explicit input before the session default', () => {
+    const stored = { variant: 'debug', avdName: 'Session_API_35' };
+
+    expect(resolveEmulatorStatusAvdName('Explicit_API_36', stored)).toBe('Explicit_API_36');
+    expect(resolveEmulatorStatusAvdName(undefined, stored)).toBe('Session_API_35');
+    expect(resolveEmulatorStatusAvdName(undefined, null)).toBeUndefined();
+  });
+
+  it('preserves an explicitly blank status AVD for direct-boundary rejection', () => {
+    const stored = { variant: 'debug', avdName: 'Session_API_35' };
+
+    expect(emulatorStatusInput('', stored)).toEqual({ avdName: '' });
+    expect(emulatorStatusInput(undefined, stored)).toEqual({ avdName: 'Session_API_35' });
+    expect(emulatorStatusInput(undefined, null)).toEqual({});
   });
 
   it('serializes JSON text content', () => {

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { runCommand } from '../shared/command.js';
+import { runCommand, type CommandOptions } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
 export interface AvdInfo {
@@ -100,12 +100,14 @@ function avdInfo(name: string, dependencies: AvdDiscoveryDependencies): AvdInfo 
 }
 
 export async function listAvds(
-  dependencies: AvdDiscoveryDependencies = defaultDependencies()
+  dependencies: AvdDiscoveryDependencies = defaultDependencies(),
+  options: CommandOptions = {}
 ): Promise<Success<{ avds: AvdInfo[] }> | Failure> {
   const emulator = resolveEmulatorExecutable(dependencies);
   const result = await dependencies.run(emulator, ['-list-avds'], {
+    ...options,
     env: dependencies.env,
-    timeoutMs: 30_000,
+    timeoutMs: options.timeoutMs ?? 30_000,
     classificationOnFailure: 'COMMAND_FAILED'
   });
 

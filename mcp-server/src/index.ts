@@ -44,6 +44,8 @@ import {
   handleWipeEmulator
 } from './tools/handlers.js';
 
+const avdNameSchema = z.string().trim().min(1, 'avdName must not be blank');
+
 export function createServer(): McpServer {
   const server = new McpServer({
     name: 'androidbuildmcp',
@@ -211,7 +213,7 @@ export function createServer(): McpServer {
     {
       description: 'Reuse a ready matching emulator or start and own the requested AVD.',
       inputSchema: {
-        avdName: z.string(),
+        avdName: avdNameSchema,
         headless: z.boolean().optional(),
         coldBoot: z.boolean().optional(),
         timeoutMs: z.number().int().positive().optional()
@@ -224,7 +226,7 @@ export function createServer(): McpServer {
     'get_emulator_status',
     {
       description: 'Return readiness and plugin-ownership status for a requested AVD.',
-      inputSchema: { avdName: z.string() }
+      inputSchema: { avdName: avdNameSchema.optional() }
     },
     handleGetEmulatorStatus
   );
@@ -233,7 +235,7 @@ export function createServer(): McpServer {
     'stop_emulator',
     {
       description: 'Stop only the plugin-owned emulator for the requested AVD.',
-      inputSchema: { avdName: z.string() }
+      inputSchema: { avdName: avdNameSchema }
     },
     handleStopEmulator
   );
@@ -241,9 +243,9 @@ export function createServer(): McpServer {
   server.registerTool(
     'wipe_emulator',
     {
-      description: 'Wipe a stopped AVD only after an exact destructive confirmation.',
+      description: 'Safely reset a stopped AVD under an exclusive lease after exact destructive confirmation.',
       inputSchema: {
-        avdName: z.string(),
+        avdName: avdNameSchema,
         confirmation: z.string(),
         headless: z.boolean().optional(),
         timeoutMs: z.number().int().positive().optional()

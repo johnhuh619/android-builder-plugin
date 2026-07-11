@@ -2,9 +2,17 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { adb, listDevices, parseAdbDevices, type AdbDevice } from './adb.js';
+import { adb, parseAdbDevices, type AdbDevice } from './adb.js';
 import { listAvds, type AvdInfo } from './avd.js';
-import type { CommandResult } from '../shared/command.js';
+import {
+  acquireExclusiveAvdLease,
+  openConsolePortReporter,
+  resetAvdData,
+  type AvdExclusiveLease,
+  type EmulatorConsoleReporter,
+  type OperationDeadline
+} from './emulatorRuntime.js';
+import type { CommandOptions, CommandResult } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
 export interface EmulatorStatus {
@@ -37,14 +45,21 @@ export interface WipeEmulatorInput {
 }
 
 export interface EmulatorDependencies {
-  listAvds: typeof listAvds;
-  listDevices(): Promise<AdbDevice[] | Failure>;
-  adb(args: string[]): Promise<CommandResult>;
+  listAvds(options?: CommandOptions): ReturnType<typeof listAvds>;
+  listDevices(options?: CommandOptions): Promise<AdbDevice[] | Failure>;
+  adb(args: string[], options?: CommandOptions): Promise<CommandResult>;
   emulatorExecutable: string;
   spawn(file: string, args: string[], options: SpawnOptions): ChildProcess;
   now(): number;
   sleep(milliseconds: number): Promise<void>;
   pollIntervalMs: number;
+  openConsolePortReporter(timeoutMs: number): Promise<Success<{ reporter: EmulatorConsoleReporter }> | Failure>;
+  acquireExclusiveAvdLease(avdPath: string, timeoutMs: number): Promise<Success<{ lease: AvdExclusiveLease }> | Failure>;
+  resetAvdData(
+    avdName: string,
+    lease: AvdExclusiveLease,
+    operation: OperationDeadline
+  ): Promise<Success<{ avdPath: string; removed: string[] }> | Failure>;
 }
 
 interface EmulatorStatusInput {
@@ -53,14 +68,86 @@ interface EmulatorStatusInput {
 
 interface OwnedEmulator {
   avdName: string;
-  deviceId: string;
+  deviceId: string | null;
   child: ChildProcess;
 }
 
 const ownedEmulators = new Map<string, OwnedEmulator>();
+const avdMutationTails = new Map<string, Promise<void>>();
+const CHILD_TERMINATION_GRACE_MS = 1_000;
+const STOP_TIMEOUT_MS = 30_000;
 
-function ownershipKey(avdName: string, deviceId: string): string {
-  return `${avdName}\u0000${deviceId}`;
+function deleteOwnershipIfChild(avdName: string, child: ChildProcess): void {
+  if (ownedEmulators.get(avdName)?.child === child) {
+    ownedEmulators.delete(avdName);
+  }
+}
+
+function isChildTerminated(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function signalChildOnceAndWait(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  dependencies: EmulatorDependencies
+): Promise<boolean> {
+  if (isChildTerminated(child)) {
+    return true;
+  }
+
+  let observedTermination = false;
+  let finish: () => void = () => undefined;
+  const terminated = new Promise<void>((resolve) => {
+    finish = () => {
+      observedTermination = true;
+      resolve();
+    };
+    child.once('exit', finish);
+    child.once('close', finish);
+  });
+
+  try {
+    child.kill(signal);
+  } catch {
+    // A close event may still follow a failed signal attempt.
+  }
+
+  if (!isChildTerminated(child) && !observedTermination) {
+    await Promise.race([terminated, dependencies.sleep(CHILD_TERMINATION_GRACE_MS)]);
+  }
+  child.off('exit', finish);
+  child.off('close', finish);
+
+  return observedTermination || isChildTerminated(child);
+}
+
+async function signalChildAndWait(child: ChildProcess, dependencies: EmulatorDependencies): Promise<boolean> {
+  if (await signalChildOnceAndWait(child, 'SIGTERM', dependencies)) {
+    return true;
+  }
+
+  return await signalChildOnceAndWait(child, 'SIGKILL', dependencies);
+}
+
+async function withAvdMutation<T>(avdName: string, operation: () => Promise<T>): Promise<T> {
+  const previous = avdMutationTails.get(avdName) ?? Promise.resolve();
+  let release: () => void = () => undefined;
+  const turn = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.catch(() => undefined).then(() => turn);
+  avdMutationTails.set(avdName, tail);
+
+  await previous.catch(() => undefined);
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (avdMutationTails.get(avdName) === tail) {
+      avdMutationTails.delete(avdName);
+    }
+  }
 }
 
 function executable(name: string): string {
@@ -96,17 +183,20 @@ export function resolveEmulatorExecutable(
 
 function defaultDependencies(): EmulatorDependencies {
   return {
-    listAvds,
-    listDevices: async () => {
-      const result = await listDevices();
+    listAvds: (options) => listAvds(undefined, options),
+    listDevices: async (options) => {
+      const result = await adb(['devices', '-l'], options);
       return result.ok ? parseAdbDevices(result.stdout) : result;
     },
-    adb: (args) => adb(args),
+    adb: (args, options) => adb(args, options),
     emulatorExecutable: resolveEmulatorExecutable(),
     spawn: (file, args, options) => spawn(file, args, options),
     now: () => Date.now(),
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-    pollIntervalMs: 1_000
+    pollIntervalMs: 1_000,
+    openConsolePortReporter,
+    acquireExclusiveAvdLease,
+    resetAvdData
   };
 }
 
@@ -117,11 +207,36 @@ function avdFailure(avdName: string | undefined, avds: AvdInfo[]): Failure {
   return fail('AVD_NOT_FOUND', 'resolve emulator AVD', null, '', detail);
 }
 
+function blankAvdNameFailure(command: string): Failure {
+  return fail('AVD_NOT_FOUND', command, null, '', 'avdName must not be blank.');
+}
+
+function deadlineFailure(avdName: string): Failure {
+  return fail('EMULATOR_BOOT_FAILED', `ensure emulator ${avdName}`, null, '', `Timed out waiting for ${avdName} to become ready.`);
+}
+
+function remainingProbeOptions(
+  dependencies: EmulatorDependencies,
+  deadline: number | undefined
+): CommandOptions | null {
+  if (deadline === undefined) {
+    return {};
+  }
+
+  const timeoutMs = Math.floor(deadline - dependencies.now());
+  return timeoutMs > 0 ? { timeoutMs } : null;
+}
+
 async function resolveAvd(
   input: EmulatorStatusInput,
-  dependencies: EmulatorDependencies
+  dependencies: EmulatorDependencies,
+  deadline?: number
 ): Promise<Success<{ avd: AvdInfo }> | Failure> {
-  const discovered = await dependencies.listAvds();
+  const options = remainingProbeOptions(dependencies, deadline);
+  if (!options) {
+    return deadlineFailure(input.avdName ?? 'requested AVD');
+  }
+  const discovered = await dependencies.listAvds(options);
   if (!discovered.ok) {
     return discovered;
   }
@@ -148,68 +263,191 @@ function stoppedStatus(avdName: string): EmulatorStatus {
 }
 
 function applyOwnership(status: EmulatorStatus): EmulatorStatus {
-  const owned = status.deviceId ? ownedEmulators.get(ownershipKey(status.avdName, status.deviceId)) : undefined;
+  const owned = ownedEmulators.get(status.avdName);
   if (!owned) {
+    return status;
+  }
+
+  if (isChildTerminated(owned.child)) {
+    deleteOwnershipIfChild(status.avdName, owned.child);
+    return status;
+  }
+
+  if (owned.deviceId === null) {
+    if (status.deviceId !== null) {
+      return status;
+    }
+    return { ...status, state: 'starting', owned: true, pid: owned.child.pid ?? null };
+  }
+  if (status.deviceId !== owned.deviceId) {
     return status;
   }
 
   return { ...status, owned: true, pid: owned.child.pid ?? null };
 }
 
+function stoppedOrPendingStatus(avdName: string): EmulatorStatus {
+  const owned = ownedEmulators.get(avdName);
+  if (!owned || isChildTerminated(owned.child)) {
+    if (owned) deleteOwnershipIfChild(avdName, owned.child);
+    return stoppedStatus(avdName);
+  }
+
+  return applyOwnership({
+    ...stoppedStatus(avdName),
+    deviceId: owned.deviceId,
+    state: 'starting'
+  });
+}
+
 function parseEmulatorAvdName(stdout: string): string | null {
-  return stdout
+  const lines = stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0 && !/^OK$/i.test(line)) ?? null;
+    .filter(Boolean);
+  if (lines.length < 1 || lines.length > 2 || (lines.length === 2 && lines[1] !== 'OK')) {
+    return null;
+  }
+
+  const name = lines[0]!;
+  if (/^(?:OK$|KO\b|WARNING\b|ERROR\b)/i.test(name) || /[\u0000-\u001f\u007f]/.test(name)) {
+    return null;
+  }
+
+  return name;
+}
+
+function isUnlockedInteractiveWindow(stdout: string): boolean {
+  const lockscreenHidden =
+    /mShowingLockscreen=false/.test(stdout) ||
+    /isStatusBarKeyguard=false/.test(stdout) ||
+    /mKeyguardShowing=false/.test(stdout);
+  const lockscreenVisible =
+    /mShowingLockscreen=true/.test(stdout) ||
+    /isStatusBarKeyguard=true/.test(stdout) ||
+    /mKeyguardShowing=true/.test(stdout);
+  const dreamHidden =
+    /mDreamingLockscreen=false/.test(stdout) ||
+    /mShowingDream=false/.test(stdout);
+  const dreamVisible =
+    /mDreamingLockscreen=true/.test(stdout) ||
+    /mShowingDream=true/.test(stdout);
+  const interactive = /m(?:Awake|Interactive)=true/.test(stdout);
+
+  return lockscreenHidden && !lockscreenVisible && dreamHidden && !dreamVisible && interactive;
 }
 
 export async function getEmulatorStatus(
   input: EmulatorStatusInput = {},
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
+  if (input.avdName !== undefined && input.avdName.trim().length === 0) {
+    return blankAvdNameFailure('get emulator status');
+  }
   const avd = await resolveAvd(input, dependencies);
   if (!avd.ok) {
     return avd;
   }
 
-  const devices = await dependencies.listDevices();
+  return await getResolvedEmulatorStatus(avd.avd, dependencies);
+}
+
+async function getResolvedEmulatorStatus(
+  avd: AvdInfo,
+  dependencies: EmulatorDependencies,
+  deadline?: number,
+  expectedDeviceId?: string
+): Promise<Success<EmulatorStatus> | Failure> {
+  const listOptions = remainingProbeOptions(dependencies, deadline);
+  if (!listOptions) {
+    return deadlineFailure(avd.name);
+  }
+  const devices = await dependencies.listDevices(listOptions);
   if (!Array.isArray(devices)) {
     return devices;
   }
-  const emulatorDevices = devices.filter((device) => device.isEmulator);
+  const emulatorDevices = devices.filter(
+    (device) => device.isEmulator && (expectedDeviceId === undefined || device.id === expectedDeviceId)
+  );
+  if (expectedDeviceId !== undefined && emulatorDevices.length === 0) {
+    return ok(stoppedOrPendingStatus(avd.name));
+  }
   const matches: AdbDevice[] = [];
   for (const device of emulatorDevices) {
-    const name = await dependencies.adb(['-s', device.id, 'emu', 'avd', 'name']);
-    if (name.ok && parseEmulatorAvdName(name.stdout) === avd.avd.name) {
+    const nameOptions = remainingProbeOptions(dependencies, deadline);
+    if (!nameOptions) {
+      return deadlineFailure(avd.name);
+    }
+    const name = await dependencies.adb(['-s', device.id, 'emu', 'avd', 'name'], nameOptions);
+    if (!name.ok) {
+      return fail(
+        'EMULATOR_BOOT_FAILED',
+        'get emulator status',
+        name.exitCode,
+        name.stdoutTail,
+        `Unable to identify visible emulator ${device.id}: ${name.stderrTail}`
+      );
+    }
+    const emulatorAvdName = parseEmulatorAvdName(name.stdout);
+    if (!emulatorAvdName) {
+      return fail(
+        'EMULATOR_BOOT_FAILED',
+        'get emulator status',
+        name.exitCode,
+        name.stdout,
+        `Visible emulator ${device.id} returned malformed AVD-name output.`
+      );
+    }
+    if (expectedDeviceId !== undefined && emulatorAvdName !== avd.name) {
+      return fail(
+        'EMULATOR_BOOT_FAILED',
+        'get emulator status',
+        null,
+        name.stdout,
+        `Spawned emulator serial ${expectedDeviceId} identifies AVD ${emulatorAvdName}, not ${avd.name}.`
+      );
+    }
+    if (emulatorAvdName === avd.name) {
       matches.push(device);
     }
   }
 
   if (matches.length === 0) {
-    return ok(stoppedStatus(avd.avd.name));
+    return ok(stoppedOrPendingStatus(avd.name));
   }
   if (matches.length !== 1) {
-    return fail('EMULATOR_BOOT_FAILED', 'get emulator status', null, '', `Multiple running emulators match AVD ${avd.avd.name}.`);
+    return fail('EMULATOR_BOOT_FAILED', 'get emulator status', null, '', `Multiple running emulators match AVD ${avd.name}.`);
   }
 
   const device = matches[0]!;
   if (device.state !== 'device') {
-    return ok(applyOwnership({ ...stoppedStatus(avd.avd.name), deviceId: device.id, state: 'offline' }));
+    return ok(applyOwnership({ ...stoppedStatus(avd.name), deviceId: device.id, state: 'offline' }));
   }
 
-  const boot = await dependencies.adb(['-s', device.id, 'shell', 'getprop', 'sys.boot_completed']);
-  const packages = await dependencies.adb(['-s', device.id, 'shell', 'pm', 'path', 'android']);
-  const window = await dependencies.adb(['-s', device.id, 'shell', 'dumpsys', 'window']);
+  const bootOptions = remainingProbeOptions(dependencies, deadline);
+  if (!bootOptions) {
+    return deadlineFailure(avd.name);
+  }
+  const boot = await dependencies.adb(
+    ['-s', device.id, 'shell', 'getprop', 'sys.boot_completed'],
+    bootOptions
+  );
+  const packageOptions = remainingProbeOptions(dependencies, deadline);
+  if (!packageOptions) {
+    return deadlineFailure(avd.name);
+  }
+  const packages = await dependencies.adb(['-s', device.id, 'shell', 'pm', 'path', 'android'], packageOptions);
+  const windowOptions = remainingProbeOptions(dependencies, deadline);
+  if (!windowOptions) {
+    return deadlineFailure(avd.name);
+  }
+  const window = await dependencies.adb(['-s', device.id, 'shell', 'dumpsys', 'window'], windowOptions);
   const bootCompleted = boot.ok && boot.stdout.trim() === '1';
   const packageManagerReady = packages.ok && packages.stdout.trim().startsWith('package:');
-  const unlocked =
-    window.ok &&
-    /mShowingLockscreen=false/.test(window.stdout) &&
-    /mDreamingLockscreen=false/.test(window.stdout) &&
-    /m(?:Awake|Interactive)=true/.test(window.stdout);
+  const unlocked = window.ok && isUnlockedInteractiveWindow(window.stdout);
 
   return ok(applyOwnership({
-    ...stoppedStatus(avd.avd.name),
+    ...stoppedStatus(avd.name),
     deviceId: device.id,
     state: bootCompleted && packageManagerReady && unlocked ? 'ready' : 'starting',
     bootCompleted,
@@ -218,12 +456,8 @@ export async function getEmulatorStatus(
   }));
 }
 
-function emulatorArgs(input: EnsureEmulatorInput, wipe = false): string[] {
-  const args = ['-avd', input.avdName];
-  if (wipe) {
-    args.push('-wipe-data');
-  }
-  args.push('-no-snapshot-save');
+function emulatorArgs(input: EnsureEmulatorInput, reportArgument: string): string[] {
+  const args = ['-avd', input.avdName, '-report-console', reportArgument, '-no-snapshot-save'];
   if (input.headless) {
     args.push('-no-window', '-no-audio');
   }
@@ -240,78 +474,168 @@ function bootFailure(input: EnsureEmulatorInput, detail: string): Failure {
   ]);
 }
 
+function stopTimeoutFailure(deviceId: string | null): Failure {
+  const target = deviceId ? `owned emulator serial ${deviceId}` : 'the plugin-owned emulator process';
+  return fail(
+    'COMMAND_TIMEOUT',
+    'stop emulator',
+    null,
+    '',
+    `Timed out waiting for ${target} to stop.`
+  );
+}
+
+async function terminateSpawnedChild(
+  input: EnsureEmulatorInput,
+  child: ChildProcess,
+  dependencies: EmulatorDependencies,
+  cause: string
+): Promise<Failure | null> {
+  if (await signalChildAndWait(child, dependencies)) {
+    return null;
+  }
+
+  const pid = child.pid ?? 'unknown';
+  return bootFailure(
+    input,
+    `${cause} Unable to confirm termination of spawned emulator process ${pid} after SIGTERM and SIGKILL.`
+  );
+}
+
 async function startAndWait(
   input: EnsureEmulatorInput,
+  avd: AvdInfo,
   dependencies: EmulatorDependencies,
-  wipe = false
+  deadline: number
 ): Promise<Success<EmulatorStatus> | Failure> {
+  const existing = ownedEmulators.get(avd.name);
+  if (existing && !isChildTerminated(existing.child)) {
+    return bootFailure(input, `A plugin-owned emulator process for ${avd.name} is already pending or running.`);
+  }
+  if (existing) {
+    deleteOwnershipIfChild(avd.name, existing.child);
+  }
+
+  const reporterOptions = remainingProbeOptions(dependencies, deadline);
+  if (!reporterOptions?.timeoutMs) {
+    return deadlineFailure(avd.name);
+  }
+  const openedReporter = await dependencies.openConsolePortReporter(reporterOptions.timeoutMs);
+  if (!openedReporter.ok) {
+    return openedReporter;
+  }
+  const reporter = openedReporter.reporter;
+
+  const spawnOptions = remainingProbeOptions(dependencies, deadline);
+  if (!spawnOptions) {
+    await reporter.close();
+    return deadlineFailure(avd.name);
+  }
+
   let child: ChildProcess;
   try {
-    child = dependencies.spawn(dependencies.emulatorExecutable, emulatorArgs(input, wipe), {
+    child = dependencies.spawn(dependencies.emulatorExecutable, emulatorArgs(input, reporter.reportArgument), {
       shell: false,
       windowsHide: true,
       stdio: 'ignore'
     });
   } catch (error) {
+    await reporter.close();
     const message = error instanceof Error ? error.message : String(error);
     return bootFailure(input, message);
   }
 
-  const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
-  let discoveredKey: string | null = null;
+  const owned: OwnedEmulator = { avdName: avd.name, deviceId: null, child };
+  ownedEmulators.set(avd.name, owned);
   let childFailure: string | null = null;
   let resolveChildFailure: (detail: string) => void = () => undefined;
   const childFailed = new Promise<string>((resolve) => {
     resolveChildFailure = resolve;
   });
   const clearOwnership = (): void => {
-    if (discoveredKey) {
-      ownedEmulators.delete(discoveredKey);
-    }
+    deleteOwnershipIfChild(avd.name, child);
   };
   const recordChildFailure = (detail: string): void => {
     if (childFailure) {
       return;
     }
     childFailure = detail;
-    clearOwnership();
     resolveChildFailure(detail);
   };
-  child.once('error', (error) => recordChildFailure(error.message));
-  child.once('exit', (code, signal) => recordChildFailure(`Emulator exited early with code=${code ?? 'null'} signal=${signal ?? 'null'}.`));
+  child.on('error', (error) => recordChildFailure(error.message));
+  child.once('exit', (code, signal) => {
+    clearOwnership();
+    recordChildFailure(`Emulator exited early with code=${code ?? 'null'} signal=${signal ?? 'null'}.`);
+  });
+  child.once('close', clearOwnership);
+
+  const report = await Promise.race([
+    reporter.reportedDevice,
+    childFailed.then((detail) => bootFailure(input, detail))
+  ]);
+  await reporter.close();
+  if (!report.ok) {
+    const cleanupFailure = await terminateSpawnedChild(
+      input,
+      child,
+      dependencies,
+      report.stderrTail || report.command
+    );
+    if (cleanupFailure) {
+      return cleanupFailure;
+    }
+    clearOwnership();
+    return report;
+  }
+  if (ownedEmulators.get(avd.name) !== owned || isChildTerminated(child)) {
+    clearOwnership();
+    return bootFailure(input, 'The spawned emulator exited before its reported serial could be owned.');
+  }
+  owned.deviceId = report.deviceId;
 
   for (;;) {
     const status = await Promise.race([
-      getEmulatorStatus({ avdName: input.avdName }, dependencies),
+      getResolvedEmulatorStatus(avd, dependencies, deadline, report.deviceId),
       childFailed.then((detail) => bootFailure(input, detail))
     ]);
     if (!status.ok) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGTERM');
+      const cleanupFailure = await terminateSpawnedChild(
+        input,
+        child,
+        dependencies,
+        status.stderrTail || status.command
+      );
+      if (cleanupFailure) {
+        return cleanupFailure;
       }
       clearOwnership();
       return status;
     }
-    if (status.deviceId) {
-      const key = ownershipKey(input.avdName, status.deviceId);
-      if (!ownedEmulators.has(key)) {
-        ownedEmulators.set(key, { avdName: input.avdName, deviceId: status.deviceId, child });
-        child.once('close', () => ownedEmulators.delete(key));
-      }
-      discoveredKey = key;
-      const ownedStatus = applyOwnership(status);
-      if (ownedStatus.state === 'ready') {
-        return ok(ownedStatus);
-      }
+    if (status.state === 'ready' && status.deviceId === report.deviceId && status.owned) {
+      return ok(status);
     }
-    if (dependencies.now() >= deadline) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGTERM');
+    const remainingBeforeSleep = Math.floor(deadline - dependencies.now());
+    if (remainingBeforeSleep <= 0) {
+      const detail = `Timed out waiting for ${input.avdName} to become ready.`;
+      const cleanupFailure = await terminateSpawnedChild(input, child, dependencies, detail);
+      if (cleanupFailure) {
+        return cleanupFailure;
       }
       clearOwnership();
-      return bootFailure(input, `Timed out waiting for ${input.avdName} to become ready.`);
+      return bootFailure(input, detail);
     }
-    await dependencies.sleep(dependencies.pollIntervalMs);
+    const failedDuringSleep = await Promise.race([
+      dependencies.sleep(Math.min(dependencies.pollIntervalMs, remainingBeforeSleep)).then(() => null),
+      childFailed
+    ]);
+    if (failedDuringSleep) {
+      const cleanupFailure = await terminateSpawnedChild(input, child, dependencies, failedDuringSleep);
+      if (cleanupFailure) {
+        return cleanupFailure;
+      }
+      clearOwnership();
+      return bootFailure(input, failedDuringSleep);
+    }
   }
 }
 
@@ -319,48 +643,104 @@ export async function ensureEmulator(
   input: EnsureEmulatorInput,
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
-  const current = await getEmulatorStatus({ avdName: input.avdName }, dependencies);
-  if (!current.ok || current.state === 'ready') {
-    return current;
+  if (input.avdName.trim().length === 0) {
+    return blankAvdNameFailure('ensure emulator');
   }
-  if (current.state !== 'stopped') {
-    return bootFailure(input, `A matching emulator is ${current.state} but did not reach readiness.`);
-  }
-  return await startAndWait(input, dependencies);
+  return await withAvdMutation(input.avdName, async () => {
+    const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
+    const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline);
+    if (!avd.ok) {
+      return avd;
+    }
+    const existing = ownedEmulators.get(input.avdName);
+    if (existing && !isChildTerminated(existing.child)) {
+      if (existing.deviceId === null) {
+        return bootFailure(
+          input,
+          `A plugin-owned emulator process for ${input.avdName} is still pending without a reported serial.`
+        );
+      }
+      const ownedStatus = await getResolvedEmulatorStatus(
+        avd.avd,
+        dependencies,
+        deadline,
+        existing.deviceId
+      );
+      if (!ownedStatus.ok || ownedStatus.state === 'ready') {
+        return ownedStatus;
+      }
+      return bootFailure(input, `The plugin-owned emulator ${existing.deviceId} is ${ownedStatus.state}.`);
+    }
+    if (existing) {
+      deleteOwnershipIfChild(input.avdName, existing.child);
+    }
+
+    const current = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline);
+    if (!current.ok || current.state === 'ready') {
+      return current;
+    }
+    if (current.state !== 'stopped') {
+      return bootFailure(input, `A matching emulator is ${current.state} but did not reach readiness.`);
+    }
+    if (!remainingProbeOptions(dependencies, deadline)) {
+      return deadlineFailure(input.avdName);
+    }
+    return await startAndWait(input, avd.avd, dependencies, deadline);
+  });
 }
 
 export async function stopEmulator(
   input: StopEmulatorInput,
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
-  const matches = [...ownedEmulators.entries()].filter(([, owned]) => owned.avdName === input.avdName);
-  if (matches.length !== 1) {
-    return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `No plugin-owned emulator matches AVD ${input.avdName}.`);
+  if (input.avdName.trim().length === 0) {
+    return blankAvdNameFailure('stop emulator');
   }
-  const [key, owned] = matches[0]!;
-  if (owned.child.exitCode !== null || owned.child.signalCode !== null) {
-    ownedEmulators.delete(key);
-    return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `The owned emulator process for ${input.avdName} has exited.`);
-  }
+  return await withAvdMutation(input.avdName, async () => {
+    const owned = ownedEmulators.get(input.avdName);
+    if (!owned) {
+      return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `No plugin-owned emulator matches AVD ${input.avdName}.`);
+    }
+    if (isChildTerminated(owned.child)) {
+      deleteOwnershipIfChild(input.avdName, owned.child);
+      return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `The owned emulator process for ${input.avdName} has exited.`);
+    }
 
-  const identity = await dependencies.adb(['-s', owned.deviceId, 'emu', 'avd', 'name']);
-  if (!identity.ok || parseEmulatorAvdName(identity.stdout) !== input.avdName) {
-    ownedEmulators.delete(key);
-    return fail(
-      'EMULATOR_NOT_OWNED',
-      'stop emulator',
-      null,
-      '',
-      `Unable to verify plugin ownership of serial ${owned.deviceId} for AVD ${input.avdName}.`
-    );
-  }
+    const deadline = dependencies.now() + STOP_TIMEOUT_MS;
+    if (!(await signalChildAndWait(owned.child, dependencies))) {
+      return fail(
+        'COMMAND_FAILED',
+        'stop emulator',
+        null,
+        '',
+        `Unable to confirm termination of the plugin-owned emulator process ${owned.child.pid ?? 'unknown'}; ownership was retained for retry.`
+      );
+    }
+    if (owned.deviceId === null) {
+      deleteOwnershipIfChild(input.avdName, owned.child);
+      return ok(stoppedStatus(input.avdName));
+    }
 
-  const result = await dependencies.adb(['-s', owned.deviceId, 'emu', 'kill']);
-  if (!result.ok) {
-    return result;
-  }
-  ownedEmulators.delete(key);
-  return ok(stoppedStatus(input.avdName));
+    for (;;) {
+      const listOptions = remainingProbeOptions(dependencies, deadline);
+      if (!listOptions) {
+        return stopTimeoutFailure(owned.deviceId);
+      }
+      const devices = await dependencies.listDevices(listOptions);
+      if (!Array.isArray(devices)) {
+        return devices;
+      }
+      if (!devices.some((device) => device.id === owned.deviceId)) {
+        deleteOwnershipIfChild(input.avdName, owned.child);
+        return ok(stoppedStatus(input.avdName));
+      }
+      const remainingBeforeSleep = Math.floor(deadline - dependencies.now());
+      if (remainingBeforeSleep <= 0) {
+        return stopTimeoutFailure(owned.deviceId);
+      }
+      await dependencies.sleep(Math.min(dependencies.pollIntervalMs, remainingBeforeSleep));
+    }
+  });
 }
 
 export async function wipeEmulator(
@@ -376,15 +756,75 @@ export async function wipeEmulator(
       `Confirmation must exactly equal WIPE:${input.avdName}.`
     );
   }
+  if (input.avdName.trim().length === 0) {
+    return blankAvdNameFailure('wipe emulator');
+  }
+  return await withAvdMutation(input.avdName, async () => {
+    const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
+    const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline);
+    if (!avd.ok) {
+      return avd;
+    }
+    if (!avd.avd.path) {
+      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} has no validated data path.`);
+    }
+    const existing = ownedEmulators.get(input.avdName);
+    if (existing && !isChildTerminated(existing.child)) {
+      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} has a plugin-owned process and must be stopped before wiping.`);
+    }
+    if (existing) {
+      deleteOwnershipIfChild(input.avdName, existing.child);
+    }
 
-  const current = await getEmulatorStatus({ avdName: input.avdName }, dependencies);
-  if (!current.ok) {
-    return current;
-  }
-  if (current.state !== 'stopped') {
-    return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} must be stopped before wiping.`);
-  }
-  return await startAndWait(input, dependencies, true);
+    const current = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline);
+    if (!current.ok) {
+      return current;
+    }
+    if (current.state !== 'stopped') {
+      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} must be stopped before wiping.`);
+    }
+    const leaseOptions = remainingProbeOptions(dependencies, deadline);
+    if (!leaseOptions?.timeoutMs) {
+      return deadlineFailure(input.avdName);
+    }
+    const acquired = await dependencies.acquireExclusiveAvdLease(avd.avd.path, leaseOptions.timeoutMs);
+    if (!acquired.ok) {
+      return acquired;
+    }
+
+    try {
+      if (!(await acquired.lease.isHeld())) {
+        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
+      }
+      const lockedStatus = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline);
+      if (!lockedStatus.ok) {
+        return lockedStatus;
+      }
+      if (lockedStatus.state !== 'stopped') {
+        return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} became ${lockedStatus.state} before wiping.`);
+      }
+      if (!(await acquired.lease.isHeld())) {
+        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
+      }
+      const reset = await dependencies.resetAvdData(input.avdName, acquired.lease, {
+        deadline,
+        now: dependencies.now
+      });
+      if (!reset.ok) {
+        return reset;
+      }
+      if (!(await acquired.lease.isHeld())) {
+        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost during data reset.');
+      }
+    } finally {
+      await acquired.lease.release();
+    }
+
+    if (!remainingProbeOptions(dependencies, deadline)) {
+      return deadlineFailure(input.avdName);
+    }
+    return await startAndWait(input, avd.avd, dependencies, deadline);
+  });
 }
 
 export async function resetEmulatorSessionsForTests(): Promise<void> {
@@ -392,4 +832,5 @@ export async function resetEmulatorSessionsForTests(): Promise<void> {
     owned.child.kill('SIGTERM');
   }
   ownedEmulators.clear();
+  avdMutationTails.clear();
 }
