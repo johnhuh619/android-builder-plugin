@@ -10,11 +10,12 @@ Establish a trustworthy project and toolchain baseline before feature work. For 
 ## Route
 
 1. Run `android_doctor` before changing project files. Use its discovered paths and versions; do not infer Android Studio, SDK, JDK, or Gradle locations from an installation method.
-2. If Gradle files exist, run `detect_project`; preserve the existing wrapper, module layout, dependency catalog, theme, and SDK policy.
-3. If the requested destination is missing or empty, call `scaffold_compose_app` with explicit `destination`, `projectName`, `applicationId`, and optional `packageName`.
-4. Refuse a non-empty destination. Never move, rename, back up, delete, or merge its contents to force scaffolding.
-5. Call `set_session_defaults` only after project, module, application ID, AVD, and output directory are known. Do not guess missing values or silently choose a device or AVD.
-6. Build the untouched scaffold before feature work. Keep its tracked generated files unchanged until that build passes.
+2. After `android_doctor`, inspect the requested destination read-only. If Gradle files exist, run `detect_project` to determine whether they form a valid project. Then choose exactly one of the following destination branches. After taking a branch, stop routing; never fall through to another branch.
+   - **Existing Gradle project:** When `detect_project` confirms a valid project, preserve the existing wrapper, module layout, dependency catalog, theme, and SDK policy. A valid existing Gradle project may be non-empty; do not apply the new-project empty-destination rule to it, and never call `scaffold_compose_app` for it.
+   - **New project destination:** Only when no valid existing Gradle project exists and the destination is missing or an empty real directory, call `scaffold_compose_app` with explicit `destination`, `projectName`, `applicationId`, and optional `packageName`.
+   - **Non-empty non-project destination:** If the destination is non-empty and `detect_project` does not confirm a valid existing Gradle project, refuse it in place. Never move, rename, back up, delete, empty, or merge its contents to force scaffolding.
+3. Call `set_session_defaults` only after project, module, application ID, AVD, and output directory are known. Do not guess missing values or silently choose a device or AVD.
+4. Build the untouched scaffold before feature work. Keep its tracked generated files unchanged until that build passes.
 
 ## Safety Gates
 
