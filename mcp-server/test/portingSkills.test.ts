@@ -139,4 +139,27 @@ describe('lean porting skills', () => {
       `JDK ${SCAFFOLD_VERSIONS.jdk}`
     ]);
   });
+
+  it('routes Compose translation through focused references', () => {
+    const skill = readSkill('android-compose-ui-patterns');
+    for (const topic of [
+      'App shell', 'Navigation', 'State and effects', 'Lists and pagers',
+      'Forms and focus', 'Motion', 'Accessibility', 'Media3', 'Verification'
+    ]) {
+      expect(skill).toContain(topic);
+    }
+    expect(skill.split('\n').length).toBeLessThanOrEqual(180);
+    expectReferenceLinksToExist('android-compose-ui-patterns');
+  });
+
+  it('requires behavior-preserving Compose view refactoring', () => {
+    const skill = readSkill('android-compose-view-refactor');
+    for (const term of [
+      'ScreenState', 'ScreenEvent', 'SavedStateHandle', 'stable keys',
+      'recomposition', 'preview', 'behavior', 'visual'
+    ]) {
+      expect(skill).toContain(term);
+    }
+    expectReferenceLinksToExist('android-compose-view-refactor');
+  });
 });
