@@ -328,4 +328,32 @@ describe('lean porting skills', () => {
       'Tier reporting remains debug/test-private so verification can diagnose selection and fallback decisions without making renderer policy a product dependency.'
     ]);
   });
+
+  it('routes one evidence-backed iOS-to-Android vertical slice', () => {
+    const skill = readSkill('ios-to-android-port');
+    for (const term of [
+      'Build iOS Apps', 'supplied screenshots', 'outputDir', 'vertical slice',
+      'android-project-scaffolding', 'android-compose-ui-patterns',
+      'android-compose-view-refactor', 'android-liquid-glass-porting',
+      'android_doctor', 'scaffold_compose_app', 'ensure_emulator',
+      'assemble_debug', 'find_apk', 'install_apk', 'launch_app',
+      'screenshot', 'dump_ui_hierarchy', 'swipe', 'intentional differences'
+    ]) {
+      expect(skill).toContain(term);
+    }
+    expectReferenceLinksToExist('ios-to-android-port');
+  });
+
+  it('advertises lean porting without claiming deferred tools', () => {
+    const manifest = readFileSync(resolve(repositoryRoot, '.codex-plugin/plugin.json'), 'utf8');
+    const readme = readFileSync(resolve(repositoryRoot, 'README.md'), 'utf8');
+    expect(manifest).toContain('iOS-to-Android');
+    expect(readme).toContain('Lean Porting Core');
+    for (const deferred of [
+      'compare_screenshots', 'record_screen', 'build_install_launch',
+      'run_android_tests'
+    ]) {
+      expect(readme).not.toContain(`\`${deferred}\``);
+    }
+  });
 });

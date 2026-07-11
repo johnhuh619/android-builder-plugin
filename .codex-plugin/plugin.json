@@ -1,7 +1,7 @@
 {
   "name": "build-android-apps",
   "version": "0.1.0",
-  "description": "Build, run, inspect, and debug Native Android apps with Gradle, ADB, logcat, UIAutomator, and Jetpack Compose workflows.",
+  "description": "Scaffold native Jetpack Compose apps and guide evidence-backed iOS-to-Android vertical-slice ports with Gradle, ADB, emulator, screenshot, and UIAutomator workflows.",
   "author": {
     "name": "Jaewon Heo"
   },
@@ -13,6 +13,9 @@
     "emulator",
     "logcat",
     "jetpack-compose",
+    "ios-to-android",
+    "swiftui",
+    "liquid-glass",
     "debugging",
     "mcp"
   ],
@@ -20,8 +23,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Build Android Apps",
-    "shortDescription": "Build, run, inspect, and debug Native Android apps with Gradle and ADB workflows",
-    "longDescription": "Use Build Android Apps to detect Android Gradle projects, build debug APKs, install and launch apps on connected devices, capture logcat output, inspect screenshots and UIAutomator hierarchy, and interact with Android UI through safe MCP-backed workflows.",
+    "shortDescription": "Native Compose scaffolding and evidence-backed iOS-to-Android porting",
+    "longDescription": "Use Build Android Apps to create or enter native Compose projects, build and launch them on Android emulators or devices, capture screenshot and UI hierarchy evidence, and port reviewed SwiftUI slices while preserving Android-native platform behavior.",
     "developerName": "Jaewon Heo",
     "category": "Developer Tools",
     "capabilities": [
@@ -30,7 +33,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Build or debug a Native Android app with Gradle, ADB, logcat, and UIAutomator."
+      "Create a native Compose app or port one evidence-backed SwiftUI vertical slice to Android."
     ],
     "brandColor": "#3DDC84",
     "composerIcon": "./assets/build-android-apps-small.svg",
