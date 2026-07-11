@@ -86,26 +86,30 @@ fun SearchForm(
     val focusManager = LocalFocusManager.current
     val errorMessage = state.error
 
-    OutlinedTextField(
-        value = state.query,
-        onValueChange = { onEvent(FormEvent.QueryChanged(it)) },
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .imePadding(),
-        label = { Text("Search") },
-        isError = errorMessage != null,
-        supportingText = if (errorMessage == null) null else {
-            { Text(errorMessage) }
-        },
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(
-            onSearch = {
-                focusManager.clearFocus()
-                onEvent(FormEvent.Submit)
+    ) {
+        OutlinedTextField(
+            value = state.query,
+            onValueChange = { onEvent(FormEvent.QueryChanged(it)) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Search") },
+            isError = errorMessage != null,
+            supportingText = if (errorMessage == null) null else {
+                { Text(errorMessage) }
             },
-        ),
-        singleLine = true,
-    )
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(
+                onSearch = {
+                    focusManager.clearFocus()
+                    onEvent(FormEvent.Submit)
+                },
+            ),
+            singleLine = true,
+        )
+    }
 }
 ```
 

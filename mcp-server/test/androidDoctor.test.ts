@@ -20,6 +20,7 @@ interface FixtureOptions {
   javaVersion?: string | null;
   javacVersion?: string | null;
   gradleVersion?: string | null;
+  gradlePath?: string;
 }
 
 function createFixture(options: FixtureOptions = {}): {
@@ -56,8 +57,8 @@ function createFixture(options: FixtureOptions = {}): {
           });
     }
 
-    if (file === 'gradle') {
-      return options.gradleVersion === null
+    if (file === 'gradle' || file === options.gradlePath) {
+      return options.gradleVersion === null || (options.gradlePath !== undefined && file !== options.gradlePath)
         ? fail('COMMAND_FAILED', 'gradle --version', null, '', 'gradle: command not found')
         : ok({
             command: 'gradle --version',
@@ -195,6 +196,34 @@ describe('Android environment doctor', () => {
     expect(check(result.report, 'java')).toMatchObject({ status: 'pass', version: '21.0.5' });
     expect(check(result.report, 'gradle')).toMatchObject({ status: 'pass', version: '9.1.0' });
     expect(check(result.report, 'sdkRoot')).toMatchObject({ status: 'pass', path: sdkRoot });
+  });
+
+  it('reports the absolute Homebrew Gradle executable when bare Gradle is outside PATH', async () => {
+    const sdkRoot = '/env/android-sdk';
+    const gradlePath = '/opt/homebrew/bin/gradle';
+    const fixture = createFixture({
+      ...completeSdkFixture(sdkRoot),
+      env: { PATH: '/usr/bin', ANDROID_HOME: sdkRoot },
+      paths: [...(completeSdkFixture(sdkRoot).paths ?? []), gradlePath],
+      gradlePath
+    });
+
+    const result = await runAndroidDoctor(undefined, fixture.dependencies);
+
+    expect(result).toMatchObject({ ok: true, report: { healthy: true } });
+    if (!result.ok) {
+      return;
+    }
+    expect(check(result.report, 'gradle')).toMatchObject({
+      status: 'pass',
+      path: gradlePath,
+      version: '9.1.0'
+    });
+    expect(fixture.calls).toContainEqual({
+      file: gradlePath,
+      args: ['--version'],
+      env: fixture.dependencies.env
+    });
   });
 
   it('fails Java when a runtime exists without javac', async () => {

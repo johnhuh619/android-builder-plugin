@@ -181,6 +181,10 @@ describe('scaffoldComposeApp', () => {
       'utf8'
     );
     expect(activity).toContain('fun PortFixtureApp()');
+    expect(activity).toContain('enableEdgeToEdge()');
+    expect(activity).toContain('WindowInsets.safeDrawing');
+    expect(activity).toContain('.windowInsetsPadding(');
+    expect(activity.match(/WindowInsets\.safeDrawing/g)).toHaveLength(1);
     expect(activity).toContain('testTagsAsResourceId = true');
     for (const tag of ['title', 'name_input', 'advance_button', 'status', 'media_fixture', 'glass_fallback']) {
       expect(activity).toContain(`testTag("${tag}")`);
@@ -212,6 +216,26 @@ describe('scaffoldComposeApp', () => {
     expect(instrumentedTest).toContain('onNodeWithTag("advance_button").performClick()');
     expect(instrumentedTest).toContain('onNodeWithText("Advanced").assertExists()');
     expect(existsSync(resolve(input.destination, 'local.properties'))).toBe(false);
+  });
+
+  it('uses the same absolute Homebrew Gradle resolution that doctor reports healthy', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const gradlePath = '/opt/homebrew/bin/gradle';
+    const run = successfulWrapperRunner();
+
+    const result = await scaffoldComposeApp(input, run, {
+      env: { PATH: '/usr/bin' },
+      pathExists: (path) => path === gradlePath,
+      platform: 'darwin'
+    });
+
+    expect(result.ok).toBe(true);
+    expect(run).toHaveBeenCalledWith(
+      gradlePath,
+      ['wrapper', '--gradle-version', '9.1.0', '--distribution-type', 'bin'],
+      expect.objectContaining({ cwd: expect.any(String) })
+    );
   });
 
   it('accepts an existing empty destination', async () => {

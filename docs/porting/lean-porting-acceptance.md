@@ -49,6 +49,7 @@ The runner calls the plugin handlers for doctor, session defaults, owned-emulato
 | Fresh untouched control-scaffold build | PASS |
 | Settings Detail Compose implementation build | PASS |
 | API 23-compatible package launch, install, and foreground UI | PASS |
+| Fresh hierarchy package equals `com.dokilabs.portacceptance` | PASS |
 | Initial Android screenshot and fresh hierarchy | PASS |
 | Upward swipe and scrolled screenshot with fresh hierarchy | PASS |
 | Header, three sections, and nine rows in source order | PASS |
@@ -82,6 +83,7 @@ The primary evidence files are:
 - `android-acceptance.mjs` and `android-acceptance.log`
 - `scaffold-control-result.json`, `scaffold-control-files.txt`, and `scaffold-control-build.json`
 - `image-pixel-audit.swift` and `image-pixel-audit.txt`
+- `hierarchy-package-audit.mjs` and `hierarchy-package-audit.json`
 - `ios-before.txt`, `ios-after.txt`, and full before/after iOS hash lists
 - `and-presence-before.txt`, `and-presence-after.txt`, and empty AND status/hash baselines
 - `adb-before.txt`, `adb-after.txt`, `emulator-before.txt`, and `emulator-after.txt`

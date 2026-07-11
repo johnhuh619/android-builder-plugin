@@ -97,6 +97,8 @@ const requiredPublicAndroidTools = [
   'assemble_debug',
   'find_apk',
   'ensure_emulator',
+  'stop_emulator',
+  'clear_session_defaults',
   'install_apk',
   'launch_app',
   'screenshot',
@@ -796,7 +798,7 @@ describe('lean porting skills', () => {
     }
   });
 
-  it('parses base plugin metadata and required discovery keywords', () => {
+  it('parses cache-busted plugin metadata and required discovery keywords', () => {
     const manifestText = readRepositoryFile('.codex-plugin/plugin.json');
     const manifest = JSON.parse(manifestText) as {
       version?: unknown;
@@ -804,7 +806,7 @@ describe('lean porting skills', () => {
       keywords?: unknown;
     };
 
-    expect(manifest.version).toBe('0.1.0');
+    expect(manifest.version).toMatch(/^0\.1\.0\+codex\.[A-Za-z0-9][A-Za-z0-9.-]*$/);
     expect(Array.isArray(manifest.keywords)).toBe(true);
     expect(manifest.keywords).toEqual(expect.arrayContaining([
       'ios-to-android',
@@ -884,6 +886,58 @@ describe('lean porting skills', () => {
     ]);
     expect(advanceGateContractViolations(workflow)).toEqual([]);
     expectContractClausesInOrder(advanceGate, [...advanceGateClauses]);
+  });
+
+  it('retains emulator ownership and always performs ownership-safe session cleanup', () => {
+    const skill = readSkill('ios-to-android-port');
+    const workflow = readSkill('ios-to-android-port', 'references/workflow.md');
+
+    for (const contract of [skill, workflow]) {
+      expectContractClausesInOrder(contract, [
+        '`set_session_defaults`',
+        'finally-guarded block',
+        'Capture the `ensure_emulator` result',
+        '`owned: true`',
+        '`stop_emulator`',
+        'exact AVD',
+        'nested finally',
+        '`clear_session_defaults`'
+      ]);
+      expectContractClauses(contract, [
+        'Never stop a reused or otherwise unowned emulator.',
+        'Clear session defaults on both success and failure, including when emulator cleanup fails.'
+      ]);
+    }
+  });
+
+  it('requires fresh hierarchy package proof after launch and before interaction', () => {
+    const verification = readSkill(
+      'android-compose-ui-patterns',
+      'references/verification.md'
+    );
+
+    expect(verification).not.toContain('confirm the returned package/activity');
+    expectContractClausesInOrder(verification, [
+      'Run `launch_app`',
+      'fresh `dump_ui_hierarchy`',
+      'hierarchy package',
+      '`applicationId`',
+      'before foreground/evidence PASS',
+      'before interaction'
+    ]);
+  });
+
+  it('keeps IME padding on the relevant container instead of the text field', () => {
+    const layout = readSkill(
+      'android-compose-ui-patterns',
+      'references/layout-input-motion.md'
+    );
+    const formSection = markdownSection(layout, 'Forms, Focus, IME, And Sheets');
+    const example = codeFenceContents(formSection, 'kotlin')[0]!;
+
+    expect(example).toContain('Column(');
+    expect(example).toMatch(/Column\([\s\S]*modifier = modifier[\s\S]*\.imePadding\(\)/);
+    expect(example).not.toMatch(/OutlinedTextField\([\s\S]*modifier = modifier[\s\S]*\.imePadding\(\)/);
   });
 
   it('rejects a removed Required Route gate even when its token remains elsewhere', () => {

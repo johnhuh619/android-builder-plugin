@@ -11,8 +11,8 @@ Record the package, activity, device profile, API level, orientation, locale, th
 1. Run `detect_project`; confirm the intended project, module, variant, package, and launch activity.
 2. Run `list_devices`; require an explicit device when more than one is available.
 3. Run `assemble_debug`, `find_apk`, and `install_apk`. Stop if the intended artifact was not installed.
-4. Run `launch_app` and confirm the returned package/activity. Capture a bounded `capture_logcat` window for launch failures or crashes.
-5. Navigate to the named initial fixture state. Capture `screenshot` and a fresh `dump_ui_hierarchy` after the UI settles.
+4. Run `launch_app`. Capture a bounded `capture_logcat` window for launch failures or crashes; do not treat the launch result as package or activity evidence.
+5. After launch, capture a fresh `dump_ui_hierarchy` and verify the hierarchy package equals the detected `applicationId` before foreground/evidence PASS and before interaction. Stop if it does not match. Then navigate to the named initial fixture state and capture `screenshot` plus another fresh `dump_ui_hierarchy` after the UI settles.
 6. Inspect the screenshot for layout, content, typography, color, assets, system bars/insets, and visible state. Inspect hierarchy for labels, roles/states where exposed, bounds, 48 dp targets, and stable automation handles.
 7. Locate a representative control with `find_ui_element` and act with `tap_element` or the matching input tool. Prefer visible text/content descriptions and exposed test tags over coordinates.
 8. Wait for the expected observable state, then capture a second `screenshot` and a new `dump_ui_hierarchy`. Never reuse the initial hierarchy after interaction.
@@ -26,6 +26,7 @@ Use `android-debugger-agent` for the durable build, install, launch, screenshot,
 A state passes only when all are true:
 
 - The expected package is installed and launched without a blocking crash.
+- A fresh post-launch hierarchy proves that its package equals the detected `applicationId` before any interaction.
 - The screenshot shows the named visual state under the recorded context.
 - The fresh hierarchy exposes required user-facing semantics and repeatable handles.
 - The representative action reaches the expected second state.

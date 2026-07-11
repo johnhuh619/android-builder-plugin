@@ -1,4 +1,5 @@
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -7,6 +8,10 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { runCommand } from '../shared/command.js';
+import {
+  resolveGradleExecutable,
+  type GradleExecutableDependencies
+} from '../shared/gradleExecutable.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 import { scaffoldFileSystem } from './scaffoldFs.js';
 
@@ -30,6 +35,7 @@ export interface ScaffoldVersions {
 }
 
 export type ScaffoldCommandRunner = typeof runCommand;
+export type ScaffoldGradleDependencies = GradleExecutableDependencies;
 
 const COMMAND = 'scaffold_compose_app';
 
@@ -316,6 +322,7 @@ function mainActivityContents(packageName: string, projectName: string): string 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -323,8 +330,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -346,6 +356,7 @@ import ${packageName}.ui.theme.${projectName}Theme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent { ${projectName}Theme { ${projectName}App() } }
     }
 }
@@ -360,6 +371,7 @@ fun ${projectName}App() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .semantics { testTagsAsResourceId = true }
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp),
@@ -981,7 +993,12 @@ function promoteScaffold(
 
 export async function scaffoldComposeApp(
   input: ScaffoldComposeAppInput,
-  run: ScaffoldCommandRunner = runCommand
+  run: ScaffoldCommandRunner = runCommand,
+  gradleDependencies: ScaffoldGradleDependencies = {
+    env: process.env,
+    pathExists: existsSync,
+    platform: process.platform
+  }
 ): Promise<Success<{ destination: string; files: string[]; versions: ScaffoldVersions }> | Failure> {
   const validationProblem = validateInput(input);
   if (validationProblem) {
@@ -1069,7 +1086,7 @@ export async function scaffoldComposeApp(
     );
 
     const wrapper = await run(
-      'gradle',
+      resolveGradleExecutable(gradleDependencies),
       ['wrapper', '--gradle-version', SCAFFOLD_VERSIONS.gradle, '--distribution-type', 'bin'],
       { cwd: stagingPath, timeoutMs: 120_000, classificationOnFailure: 'GRADLE_BUILD_FAILED' }
     );

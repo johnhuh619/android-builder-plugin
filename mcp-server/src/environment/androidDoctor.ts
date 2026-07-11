@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { runCommand, type CommandResult } from '../shared/command.js';
+import { resolveGradleExecutable } from '../shared/gradleExecutable.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
 type DoctorStatus = 'pass' | 'warn' | 'fail';
@@ -445,19 +446,20 @@ export async function runAndroidDoctor(
             nextAction: 'Install JDK 17 or later and make matching java and javac commands available on PATH.'
           });
 
-    const gradle = await runFromPathFirst(dependencies, 'gradle', ['--version'], [
-      join('/opt/homebrew/bin', executable('gradle')),
-      join('/usr/local/bin', executable('gradle'))
-    ]);
-    const detectedGradleVersion = gradle.result.ok ? gradleVersion(gradle.result.stdout) : null;
+    const gradlePath = resolveGradleExecutable(dependencies);
+    const gradleResult = await dependencies.run(gradlePath, ['--version'], {
+      env: dependencies.env,
+      timeoutMs: 10_000
+    });
+    const detectedGradleVersion = gradleResult.ok ? gradleVersion(gradleResult.stdout) : null;
     const gradleCheck =
       detectedGradleVersion === REQUIRED.gradle
         ? check('gradle', 'pass', `Gradle ${REQUIRED.gradle} is available for wrapper bootstrap.`, {
-            path: gradle.path,
+            path: gradlePath,
             version: detectedGradleVersion
           })
         : check('gradle', 'fail', `Gradle ${REQUIRED.gradle} is required for scaffold wrapper bootstrap.`, {
-            path: gradle.path,
+            path: gradlePath,
             version: detectedGradleVersion ?? undefined,
             nextAction: `Install Gradle ${REQUIRED.gradle} and make it available on PATH.`
           });
