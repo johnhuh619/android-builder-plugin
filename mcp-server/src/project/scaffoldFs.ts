@@ -7,12 +7,18 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   writeFileSync
 } from 'node:fs';
 
 export interface ScaffoldFileIdentity {
   dev: bigint;
   ino: bigint;
+}
+
+export interface ScaffoldDescriptorMetadata extends ScaffoldFileIdentity {
+  isFile: boolean;
+  mode: bigint;
 }
 
 interface CreatedScaffoldDirectory {
@@ -39,7 +45,21 @@ export const scaffoldFileSystem = {
   },
 
   openExistingFile(path: string): number {
-    return openSync(path, constants.O_RDONLY);
+    const pathStats = lstatSync(path);
+    if (pathStats.isSymbolicLink()) {
+      throw Object.assign(new Error(`Refusing scaffold inspection open for symlink: ${path}`), {
+        code: 'ELOOP'
+      });
+    }
+
+    let flags = constants.O_RDONLY;
+    if (typeof constants.O_NONBLOCK === 'number') {
+      flags |= constants.O_NONBLOCK;
+    }
+    if (typeof constants.O_NOFOLLOW === 'number') {
+      flags |= constants.O_NOFOLLOW;
+    }
+    return openSync(path, flags);
   },
 
   openExclusiveFile(path: string, mode: number): number {
@@ -51,6 +71,11 @@ export const scaffoldFileSystem = {
     return { dev: stats.dev, ino: stats.ino };
   },
 
+  inspectDescriptor(descriptor: number): ScaffoldDescriptorMetadata {
+    const stats = fstatSync(descriptor, { bigint: true });
+    return { dev: stats.dev, ino: stats.ino, isFile: stats.isFile(), mode: stats.mode };
+  },
+
   capturePathIdentity(path: string): ScaffoldFileIdentity {
     const stats = lstatSync(path, { bigint: true });
     return { dev: stats.dev, ino: stats.ino };
@@ -58,6 +83,10 @@ export const scaffoldFileSystem = {
 
   writeDescriptor(descriptor: number, contents: Buffer): void {
     writeFileSync(descriptor, contents);
+  },
+
+  readDescriptor(descriptor: number): Buffer {
+    return readFileSync(descriptor);
   },
 
   preserveMode(descriptor: number, mode: number): void {

@@ -1,6 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { scaffoldFileSystem } from '../src/project/scaffoldFs.js';
 
@@ -56,6 +66,59 @@ describe('scaffold filesystem adapter', () => {
       if (descriptor !== undefined) {
         scaffoldFileSystem.closeDescriptor(descriptor);
       }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('rejects symlinks on existing-file inspection opens', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'android-scaffold-open-'));
+    const targetPath = join(tempDir, 'target');
+    const symlinkPath = join(tempDir, 'link');
+    let descriptor: number | undefined;
+
+    try {
+      writeFileSync(targetPath, 'external');
+      symlinkSync(targetPath, symlinkPath);
+
+      expect(() => {
+        descriptor = scaffoldFileSystem.openExistingFile(symlinkPath);
+      }).toThrow(/Refusing scaffold inspection open for symlink/);
+      expect(descriptor).toBeUndefined();
+    } finally {
+      if (descriptor !== undefined) {
+        scaffoldFileSystem.closeDescriptor(descriptor);
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('opens a FIFO for inspection without blocking', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'android-scaffold-fifo-'));
+    const fifoPath = join(tempDir, 'replacement-fifo');
+
+    try {
+      const mkfifo = spawnSync('mkfifo', [fifoPath], { encoding: 'utf8' });
+      expect(mkfifo.status, mkfifo.stderr).toBe(0);
+
+      const adapterUrl = pathToFileURL(
+        resolve(process.cwd(), 'src/project/scaffoldFs.ts')
+      ).href;
+      const script = `
+        import { scaffoldFileSystem } from ${JSON.stringify(adapterUrl)};
+        const descriptor = scaffoldFileSystem.openExistingFile(process.argv[1]);
+        scaffoldFileSystem.closeDescriptor(descriptor);
+        process.stdout.write('opened');
+      `;
+      const child = spawnSync(
+        resolve(process.cwd(), 'node_modules/.bin/tsx'),
+        ['--eval', script, fifoPath],
+        { encoding: 'utf8', timeout: 750 }
+      );
+
+      expect(child.error).toBeUndefined();
+      expect(child.status, child.stderr).toBe(0);
+      expect(child.stdout).toBe('opened');
+    } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

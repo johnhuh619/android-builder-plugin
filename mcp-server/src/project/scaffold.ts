@@ -1,7 +1,6 @@
 import {
   lstatSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   rmdirSync,
   unlinkSync
@@ -599,6 +598,8 @@ interface OwnedPath {
   kind: 'file' | 'directory';
 }
 
+type OwnedPathRegistry = ReadonlyMap<string, OwnedPath>;
+
 function captureOwnedPath(path: string, kind: OwnedPath['kind']): OwnedPath {
   const identity = scaffoldFileSystem.capturePathIdentity(path);
   return { path, dev: identity.dev, ino: identity.ino, kind };
@@ -677,6 +678,7 @@ function trackKnownStagingFiles(
 }
 
 function removeOwnedTreeBestEffort(root: OwnedPath, ownershipBoundary: OwnedPath): void {
+  // This private cache namespace belongs to the selected runner; symlinks remain untrusted.
   const removeEntry = (ownedPath: OwnedPath): void => {
     if (!matchesOwnedPath(ownershipBoundary) || !matchesOwnedPath(ownedPath)) {
       return;
@@ -759,18 +761,21 @@ function setOwnedFileMode(ownedFile: OwnedPath, mode: number): void {
 
   try {
     descriptor = scaffoldFileSystem.openExistingFile(ownedFile.path);
-    const descriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    const descriptorMetadata = scaffoldFileSystem.inspectDescriptor(descriptor);
     if (
-      descriptorIdentity.dev !== ownedFile.dev ||
-      descriptorIdentity.ino !== ownedFile.ino
+      !descriptorMetadata.isFile ||
+      descriptorMetadata.dev !== ownedFile.dev ||
+      descriptorMetadata.ino !== ownedFile.ino ||
+      !matchesOwnedPath(ownedFile)
     ) {
       throw collisionError(`Owned file changed before mode update: ${ownedFile.path}`);
     }
     scaffoldFileSystem.preserveMode(descriptor, mode);
-    const finalDescriptorIdentity = scaffoldFileSystem.captureDescriptorIdentity(descriptor);
+    const finalDescriptorMetadata = scaffoldFileSystem.inspectDescriptor(descriptor);
     if (
-      finalDescriptorIdentity.dev !== ownedFile.dev ||
-      finalDescriptorIdentity.ino !== ownedFile.ino
+      !finalDescriptorMetadata.isFile ||
+      finalDescriptorMetadata.dev !== ownedFile.dev ||
+      finalDescriptorMetadata.ino !== ownedFile.ino
     ) {
       throw collisionError(`Owned file changed during mode update: ${ownedFile.path}`);
     }
@@ -785,10 +790,51 @@ function setOwnedFileMode(ownedFile: OwnedPath, mode: number): void {
   }
 }
 
+function readOwnedSourceFile(
+  sourcePath: string,
+  registeredSource: OwnedPath | undefined
+): { contents: Buffer; mode: number } {
+  if (!registeredSource || registeredSource.kind !== 'file') {
+    throw new Error(`Staged scaffold source has no registered regular-file identity: ${sourcePath}`);
+  }
+
+  let descriptor: number | undefined;
+
+  try {
+    descriptor = scaffoldFileSystem.openExistingFile(sourcePath);
+    const metadata = scaffoldFileSystem.inspectDescriptor(descriptor);
+    if (
+      !metadata.isFile ||
+      metadata.dev !== registeredSource.dev ||
+      metadata.ino !== registeredSource.ino ||
+      !matchesOwnedPath(registeredSource)
+    ) {
+      throw new Error(`Staged scaffold source identity changed before materialization: ${sourcePath}`);
+    }
+
+    const contents = scaffoldFileSystem.readDescriptor(descriptor);
+    const finalMetadata = scaffoldFileSystem.inspectDescriptor(descriptor);
+    if (
+      !finalMetadata.isFile ||
+      finalMetadata.dev !== registeredSource.dev ||
+      finalMetadata.ino !== registeredSource.ino
+    ) {
+      throw new Error(`Staged scaffold source descriptor changed during materialization: ${sourcePath}`);
+    }
+
+    return { contents, mode: Number(metadata.mode & 0o777n) };
+  } finally {
+    if (descriptor !== undefined) {
+      scaffoldFileSystem.closeDescriptor(descriptor);
+    }
+  }
+}
+
 function materializeScaffoldFiles(
   staging: string,
   destination: string,
   files: string[],
+  stagingOwnership: OwnedPathRegistry,
   destinationExisted: boolean,
   expectedRootIdentity?: { dev: bigint; ino: bigint }
 ): Failure | null {
@@ -831,12 +877,10 @@ function materializeScaffoldFiles(
       assertMaterializationIdentities(rootIdentity, ownedPaths);
       const sourcePath = join(staging, file);
       const outputPath = join(destination, file);
-      const sourceStats = lstatSync(sourcePath, { bigint: true });
-      if (!sourceStats.isFile()) {
-        throw new Error(`Staged scaffold path is not a regular file: ${file}`);
-      }
-      const contents = readFileSync(sourcePath);
-      const mode = Number(sourceStats.mode & 0o777n);
+      const { contents, mode } = readOwnedSourceFile(
+        sourcePath,
+        stagingOwnership.get(sourcePath)
+      );
       let descriptor: number | undefined;
       let ownedFile: OwnedPath | undefined;
 
@@ -894,6 +938,7 @@ function promoteScaffold(
   staging: string,
   destination: string,
   files: string[],
+  stagingOwnership: OwnedPathRegistry,
   initialInspection: DestinationInspection
 ): Failure | null {
   const inspection = inspectDestination(destination);
@@ -921,6 +966,7 @@ function promoteScaffold(
     staging,
     destination,
     files,
+    stagingOwnership,
     inspection.exists,
     initialInspection.identity
   );
@@ -1056,7 +1102,16 @@ export async function scaffoldComposeApp(
       );
     }
 
-    const promotionProblem = promoteScaffold(stagingPath, destination, files, destinationInspection);
+    const stagingOwnershipRegistry = new Map(
+      stagingOwnedPaths.map((ownedPath) => [ownedPath.path, ownedPath] as const)
+    );
+    const promotionProblem = promoteScaffold(
+      stagingPath,
+      destination,
+      files,
+      stagingOwnershipRegistry,
+      destinationInspection
+    );
     if (promotionProblem) {
       return promotionProblem;
     }

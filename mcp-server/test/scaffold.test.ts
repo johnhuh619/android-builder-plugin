@@ -320,6 +320,40 @@ describe('scaffoldComposeApp', () => {
     expect(stagingEntries(tempDir, input.destination)).toEqual([]);
   });
 
+  it('does not copy a persistent staging replacement introduced before materialization', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const capturePathIdentity = scaffoldFileSystem.capturePathIdentity.bind(scaffoldFileSystem);
+    let stagingPath: string | undefined;
+    let replacementIdentity: { dev: bigint; ino: bigint } | undefined;
+    let replaced = false;
+    const run = successfulWrapperRunner((cwd) => {
+      stagingPath = cwd;
+    });
+    const captureSpy = vi.spyOn(scaffoldFileSystem, 'capturePathIdentity').mockImplementation((path) => {
+      if (path === input.destination && stagingPath && !replaced) {
+        replaced = true;
+        const sourcePath = resolve(stagingPath, '.gitignore');
+        unlinkSync(sourcePath);
+        writeFileSync(sourcePath, 'external replacement');
+        const stats = lstatSync(sourcePath, { bigint: true });
+        replacementIdentity = { dev: stats.dev, ino: stats.ino };
+      }
+      return capturePathIdentity(path);
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+    captureSpy.mockRestore();
+
+    expect(result).toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
+    expect(existsSync(input.destination)).toBe(false);
+    expect(stagingPath).toBeDefined();
+    const sourcePath = resolve(stagingPath!, '.gitignore');
+    const finalStats = lstatSync(sourcePath, { bigint: true });
+    expect({ dev: finalStats.dev, ino: finalStats.ino }).toEqual(replacementIdentity);
+    expect(readFileSync(sourcePath, 'utf8')).toBe('external replacement');
+  });
+
   it('rolls back only its own paths when a child appears after the final safety check', async () => {
     const tempDir = createTempDir();
     const input = fixtureInput(tempDir);
@@ -803,6 +837,46 @@ describe('scaffoldComposeApp', () => {
     expect(existsSync(input.destination)).toBe(false);
   });
 
+  it('cleans regular cache descendants written by the selected Gradle runner', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    let stagingPath: string | undefined;
+    const run = successfulWrapperRunner((cwd) => {
+      stagingPath = cwd;
+      mkdirSync(resolve(cwd, '.gradle/runner-state'));
+      writeFileSync(resolve(cwd, '.gradle/runner-state/cache.bin'), 'runner output');
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+
+    expect(result.ok).toBe(true);
+    expect(stagingPath).toBeDefined();
+    expect(existsSync(stagingPath!)).toBe(false);
+    expect(existsSync(resolve(input.destination, '.gradle'))).toBe(false);
+    expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('does not follow a symlink written inside the private Gradle cache', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const externalTarget = resolve(tempDir, 'external-cache-target');
+    mkdirSync(externalTarget);
+    writeFileSync(resolve(externalTarget, 'external.txt'), 'external');
+    let stagingPath: string | undefined;
+    const run = successfulWrapperRunner((cwd) => {
+      stagingPath = cwd;
+      symlinkSync(externalTarget, resolve(cwd, '.gradle/runner-link'), 'dir');
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+
+    expect(result).toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
+    expect(readFileSync(resolve(externalTarget, 'external.txt'), 'utf8')).toBe('external');
+    expect(stagingPath).toBeDefined();
+    expect(lstatSync(resolve(stagingPath!, '.gradle/runner-link')).isSymbolicLink()).toBe(true);
+    expect(existsSync(input.destination)).toBe(false);
+  });
+
   it('preserves a staging symlink replacement without following its target', async () => {
     const tempDir = createTempDir();
     const input = fixtureInput(tempDir);
@@ -849,6 +923,37 @@ describe('scaffoldComposeApp', () => {
     expect(result.ok).toBe(false);
     expect(statSync(externalTarget).mode & 0o777).toBe(0o600);
     expect(readFileSync(externalTarget, 'utf8')).toBe('external');
+    expect(stagingPath).toBeDefined();
+    expect(lstatSync(resolve(stagingPath!, 'gradlew')).isSymbolicLink()).toBe(true);
+    expect(existsSync(input.destination)).toBe(false);
+  });
+
+  it.runIf(process.platform !== 'win32')('rejects wrapper symlink substitution at the inspection-open boundary', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+    const movedWrapper = resolve(tempDir, 'moved-gradlew');
+    const openExistingFile = scaffoldFileSystem.openExistingFile.bind(scaffoldFileSystem);
+    let stagingPath: string | undefined;
+    let substituted = false;
+    const run = successfulWrapperRunner((cwd) => {
+      stagingPath = cwd;
+      chmodSync(resolve(cwd, 'gradlew'), 0o600);
+    });
+    const openSpy = vi.spyOn(scaffoldFileSystem, 'openExistingFile').mockImplementation((path) => {
+      if (stagingPath && path === resolve(stagingPath, 'gradlew') && !substituted) {
+        renameSync(path, movedWrapper);
+        symlinkSync(movedWrapper, path);
+        substituted = true;
+      }
+      return openExistingFile(path);
+    });
+
+    const result = await scaffoldComposeApp(input, run);
+    openSpy.mockRestore();
+
+    expect(result.ok).toBe(false);
+    expect(substituted).toBe(true);
+    expect(statSync(movedWrapper).mode & 0o777).toBe(0o600);
     expect(stagingPath).toBeDefined();
     expect(lstatSync(resolve(stagingPath!, 'gradlew')).isSymbolicLink()).toBe(true);
     expect(existsSync(input.destination)).toBe(false);
