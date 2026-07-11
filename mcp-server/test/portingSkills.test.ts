@@ -117,12 +117,21 @@ const deferredAndroidTools = [
   'run_android_tests'
 ] as const;
 
-const prohibitedDiscoveryClaims = [
-  'full product parity',
-  'automated pixel comparison',
-  'Play publishing',
-  'WebRTC'
+const advanceGateClauses = [
+  'Open the next slice only when the current manifest records:',
+  'build and launch success;',
+  'the initial Android screenshot and fresh hierarchy;',
+  'the representative interaction and resulting screenshot plus fresh hierarchy;',
+  'the app-owned/platform-owned split;',
+  'the implementation files and interaction used; and',
+  'reviewed intentional differences, including Android-native substitutions.'
 ] as const;
+
+const pluginInterfaceClauses = {
+  shortDescription: 'evidence-backed iOS-to-Android porting',
+  longDescription: 'port reviewed SwiftUI slices',
+  defaultPrompt: 'port one evidence-backed SwiftUI vertical slice to Android'
+} as const;
 
 function skillPath(name: string, relativePath = 'SKILL.md'): string {
   return resolve(repositoryRoot, 'skills', name, relativePath);
@@ -313,17 +322,13 @@ function registeredToolNames(): Set<string> {
   return new Set(Object.keys(server._registeredTools));
 }
 
-function inlineLowercaseIdentifiers(markdown: string): Set<string> {
-  return new Set(
-    [...markdown.matchAll(/`([a-z][a-z0-9]*(?:_[a-z0-9]+)*)`/g)].map(
-      (match) => match[1]!
-    )
-  );
-}
-
-function containsIdentifier(content: string, identifier: string): boolean {
-  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`).test(content);
+// Audit only explicit command/claim contexts. Negated commands and unrelated
+// inline code are intentionally outside this narrow documentation-test boundary.
+function affirmativeToolClaims(content: string): string[] {
+  const pattern = /\b(?:(do|does|did|must|should|can|will)[ \t]+not[ \t]+|(never)[ \t]+)?(?:call|run|use|invoke)[ \t]+`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?/gi;
+  return [...content.matchAll(pattern)]
+    .filter((match) => !match[1] && !match[2])
+    .map((match) => match[3]!.toLowerCase());
 }
 
 function publicToolContractViolations(
@@ -331,33 +336,27 @@ function publicToolContractViolations(
   registryTools: Set<string>
 ): string[] {
   const violations: string[] = [];
-  const referencedTools = new Set<string>();
   const deferredTools = new Set<string>(deferredAndroidTools);
+  const publicContent = Object.values(files).join('\n');
 
   if (registryTools.size !== 38) {
     violations.push(`Expected exactly 38 registered MCP tools; found ${registryTools.size}.`);
   }
 
   for (const [relativePath, content] of Object.entries(files)) {
-    for (const deferredTool of deferredAndroidTools) {
-      if (containsIdentifier(content, deferredTool)) {
-        violations.push(`Deferred tool claim in ${relativePath}: ${deferredTool}`);
-      }
-    }
-
-    for (const identifier of inlineLowercaseIdentifiers(content)) {
-      if (deferredTools.has(identifier)) {
-        continue;
-      }
-      referencedTools.add(identifier);
-      if (!registryTools.has(identifier)) {
-        violations.push(`Unknown Android tool reference in ${relativePath}: ${identifier}`);
+    for (const claim of new Set(affirmativeToolClaims(content))) {
+      if (!registryTools.has(claim)) {
+        const kind = deferredTools.has(claim) ? 'Deferred tool claim' : 'Unregistered Android tool claim';
+        violations.push(`${kind} in ${relativePath}: ${claim}`);
       }
     }
   }
 
   for (const requiredTool of requiredPublicAndroidTools) {
-    if (!referencedTools.has(requiredTool)) {
+    if (!registryTools.has(requiredTool)) {
+      violations.push(`Required Android tool is not registered: ${requiredTool}`);
+    }
+    if (!publicContent.includes(`\`${requiredTool}\``)) {
       violations.push(`Missing current Android tool reference: ${requiredTool}`);
     }
   }
@@ -365,21 +364,38 @@ function publicToolContractViolations(
   return violations;
 }
 
-function normalizeDiscoveryText(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-}
-
 function prohibitedDiscoveryClaimViolations(files: Record<string, string>): string[] {
   const violations: string[] = [];
   for (const [relativePath, content] of Object.entries(files)) {
-    const normalizedContent = normalizeDiscoveryText(content);
-    for (const claim of prohibitedDiscoveryClaims) {
-      if (normalizedContent.includes(normalizeDiscoveryText(claim))) {
-        violations.push(`Prohibited discovery claim in ${relativePath}: ${claim}`);
+    const pattern = /\b(?:(do|does|did|will|can|must)[ \t]+not[ \t]+|(never)[ \t]+)?(?:promise(?:s)?|provide(?:s)?|support(?:s)?|deliver(?:s)?|offer(?:s)?|enable(?:s)?)[ \t]+(full[ \t-]+product[ \t-]+parity|automated[ \t-]+pixel[ \t-]+comparison|play[ \t-]+publishing|webrtc)\b/gi;
+    for (const match of content.matchAll(pattern)) {
+      if (!match[1] && !match[2]) {
+        violations.push(`Prohibited discovery claim in ${relativePath}: ${match[3]!.toLowerCase()}`);
       }
     }
   }
   return violations;
+}
+
+function advanceGateContractViolations(workflow: string): string[] {
+  const advanceGate = markdownSection(workflow, 'Advance Gate');
+  return advanceGateClauses.filter(
+    (clause) => !normalizeProse(advanceGate).includes(normalizeProse(clause))
+  );
+}
+
+function pluginInterfaceContractViolations(manifestText: string): string[] {
+  const pluginInterface = (JSON.parse(manifestText) as {
+    interface?: Record<string, unknown>;
+  }).interface ?? {};
+
+  return Object.entries(pluginInterfaceClauses).flatMap(([field, clause]) => {
+    const rawValue = pluginInterface[field];
+    const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+    return values.some((value) => typeof value === 'string' && value.includes(clause))
+      ? []
+      : [`Plugin interface ${field} must include: ${clause}`];
+  });
 }
 
 describe('lean porting skills', () => {
@@ -754,6 +770,7 @@ describe('lean porting skills', () => {
       'native Jetpack Compose',
       'evidence-backed iOS-to-Android'
     ]);
+    expect(pluginInterfaceContractViolations(manifestText)).toEqual([]);
     expect(prohibitedDiscoveryClaimViolations({
       '.codex-plugin/plugin.json': manifestText
     })).toEqual([]);
@@ -820,13 +837,8 @@ describe('lean porting skills', () => {
     expectContractClauses(stopRules, [
       'Require build and launch success, the initial screenshot plus fresh hierarchy, the representative interaction plus second screenshot and fresh hierarchy, and reviewed intentional differences before opening another slice.'
     ]);
-    expectContractClausesInOrder(advanceGate, [
-      'Open the next slice only when the current manifest records:',
-      'build and launch success;',
-      'the initial Android screenshot and fresh hierarchy;',
-      'the representative interaction and resulting screenshot plus fresh hierarchy;',
-      'reviewed intentional differences, including Android-native substitutions.'
-    ]);
+    expect(advanceGateContractViolations(workflow)).toEqual([]);
+    expectContractClausesInOrder(advanceGate, [...advanceGateClauses]);
   });
 
   it('rejects a removed Required Route gate even when its token remains elsewhere', () => {
@@ -868,22 +880,68 @@ describe('lean porting skills', () => {
     }
   });
 
-  it('rejects every deferred tool claim across every Task 5 public file', () => {
-    const baselineFiles = readTask5PublicFiles();
-    const registryTools = registeredToolNames();
+  for (const deferredTool of deferredAndroidTools) {
+    it(`rejects affirmative deferred command ${deferredTool}`, () => {
+      const files = readTask5PublicFiles();
+      files['README.md'] += `\nUse \`${deferredTool}\` for this port.\n`;
 
-    for (const relativePath of task5PublicPaths) {
-      for (const deferredTool of deferredAndroidTools) {
-        const mutatedFiles = {
-          ...baselineFiles,
-          [relativePath]: `${baselineFiles[relativePath]}\nUse \`${deferredTool}\` for this port.\n`
-        };
+      expect(publicToolContractViolations(files, registeredToolNames())).toContain(
+        `Deferred tool claim in README.md: ${deferredTool}`
+      );
+    });
+  }
 
-        expect(
-          publicToolContractViolations(mutatedFiles, registryTools),
-          `Expected ${deferredTool} in ${relativePath} to be rejected`
-        ).toContain(`Deferred tool claim in ${relativePath}: ${deferredTool}`);
-      }
+  it('ignores harmless backticks and explicit tool negations', () => {
+    const files = readTask5PublicFiles();
+    files['README.md'] += [
+      'The verification state remains `pending`.',
+      'Do not use `snapshot_ui` for this workflow.'
+    ].join('\n');
+
+    expect(publicToolContractViolations(files, registeredToolNames())).toEqual([]);
+  });
+
+  it('distinguishes negated and affirmative broad discovery claims', () => {
+    expect(prohibitedDiscoveryClaimViolations({
+      'README.md': 'Build Android Apps does not promise full product parity.'
+    })).toEqual([]);
+    expect(prohibitedDiscoveryClaimViolations({
+      'README.md': 'Build Android Apps promises full product parity.'
+    })).toContain('Prohibited discovery claim in README.md: full product parity');
+  });
+
+  it('rejects an unbackticked imperative fake tool claim', () => {
+    const files = readTask5PublicFiles();
+    const workflowPath = 'skills/ios-to-android-port/references/workflow.md';
+    files[workflowPath] += '\nCall compare_images before evidence review.\n';
+
+    expect(publicToolContractViolations(files, registeredToolNames())).toContain(
+      `Unregistered Android tool claim in ${workflowPath}: compare_images`
+    );
+  });
+
+  it('rejects deletion of either complete Advance Gate evidence bullet', () => {
+    const workflow = readSkill('ios-to-android-port', 'references/workflow.md');
+    for (const clause of [
+      'the app-owned/platform-owned split;',
+      'the implementation files and interaction used; and'
+    ]) {
+      const mutated = workflow.replace(`- ${clause}\n`, '');
+      expect(advanceGateContractViolations(mutated)).toContain(clause);
+    }
+  });
+
+  it('rejects generic plugin interface discovery fields', () => {
+    const manifest = readRepositoryFile('.codex-plugin/plugin.json');
+    for (const [field, currentValue, genericValue] of [
+      ['shortDescription', 'evidence-backed iOS-to-Android porting', 'native Android workflows'],
+      ['longDescription', 'port reviewed SwiftUI slices', 'port reviewed screens'],
+      ['defaultPrompt', 'port one evidence-backed SwiftUI vertical slice to Android', 'port one mobile screen']
+    ] as const) {
+      expect(
+        pluginInterfaceContractViolations(manifest.replace(currentValue, genericValue)),
+        `Expected generic ${field} to be rejected`
+      ).not.toEqual([]);
     }
   });
 });
