@@ -283,6 +283,24 @@ describe('lean porting skills', () => {
     ]);
   });
 
+  it('aligns root wrapping scope with explicit-request source mapping', () => {
+    const portingContract = markdownSection(
+      readSkill('android-liquid-glass-porting'),
+      'Porting Contract'
+    );
+    const sourceMapping = readSkill(
+      'android-liquid-glass-porting',
+      'references/source-mapping.md'
+    );
+    const sharedBoundary = 'code-confirmed or exact user-requested boundaries';
+
+    expect(sourceMapping).toContain(sharedBoundary);
+    expect(portingContract).toContain(sharedBoundary);
+    expectContractClauses(portingContract, [
+      'Wrap glass surfaces and controls only within code-confirmed or exact user-requested boundaries; never expand to adjacent surfaces.'
+    ]);
+  });
+
   it('keeps the Liquid Glass rendering tier internal to the public composables', () => {
     const renderingTiers = readSkill(
       'android-liquid-glass-porting',

@@ -13,7 +13,7 @@ return to `android-compose-ui-patterns`.
 ## Porting Contract
 
 1. Read [Source intent mapping](references/source-mapping.md). Record the source evidence and intent before choosing an Android effect. Translucency, blur, or a glass-like screenshot alone does not activate this skill.
-2. Build the ordinary hierarchy, layout, state, navigation, and accessibility behavior with `android-compose-ui-patterns`. Wrap only source-confirmed glass surfaces and controls.
+2. Build the ordinary hierarchy, layout, state, navigation, and accessibility behavior with `android-compose-ui-patterns`. Wrap glass surfaces and controls only within code-confirmed or exact user-requested boundaries; never expand to adjacent surfaces.
 3. Use only the focused app-owned boundary `GlassSurface`, `GlassGroup`, and `GlassButton`. Do not replace it with a general `VisualMaterial`, `MaterialBackdropHost`, or renderer-specific public API.
 4. Read [Rendering tiers](references/rendering-tiers.md). Keep `Agsl`, `RenderEffect`, and `TonalFallback` selection private so capability and fallback changes never alter call sites.
 5. Read [Verification](references/verification.md). Report the active tier and prove the required source states, interaction, grouping, semantics, contrast, and fallback screenshot. Full profiling is deferred.
