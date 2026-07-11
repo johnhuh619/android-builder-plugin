@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import { createServer, type Server, type Socket } from 'node:net';
 import { existsSync } from 'node:fs';
 import { link, lstat, mkdtemp, open, readFile, realpath, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
+
+type LockHelperSpawnOptions = Pick<SpawnOptions, 'env'>;
 
 export interface EmulatorConsoleReporter {
   reportArgument: string;
@@ -14,7 +16,8 @@ export interface EmulatorConsoleReporter {
 
 const MAX_CONSOLE_REPORT_BYTES = 32;
 const MIN_EMULATOR_CONSOLE_PORT = 5_554;
-const MAX_EMULATOR_CONSOLE_PORT = 65_534;
+const MAX_EMULATOR_CONSOLE_PORT = 5_682;
+const WINDOWS_LEASE_AVD_PATH_ENV = 'ANDROIDBUILD_AVD_LEASE_PATH';
 
 function consoleReportFailure(detail: string): Failure {
   return fail('EMULATOR_BOOT_FAILED', 'receive emulator console port', null, '', detail);
@@ -53,16 +56,6 @@ export async function openConsolePortReporter(
         return;
       }
 
-      const value = contents.trim();
-      const consolePort = /^\d+$/.test(value) ? Number(value) : Number.NaN;
-      if (
-        Number.isSafeInteger(consolePort) &&
-        consolePort >= MIN_EMULATOR_CONSOLE_PORT &&
-        consolePort <= MAX_EMULATOR_CONSOLE_PORT &&
-        consolePort % 2 === 0
-      ) {
-        finish(ok({ consolePort, deviceId: `emulator-${consolePort}` }));
-      }
     });
     socket.once('error', (error) => finish(consoleReportFailure(`Console-port reporting failed: ${error.message}`)));
     socket.once('close', () => {
@@ -243,7 +236,11 @@ const POSIX_FLOCK_SCRIPT = [
 // Windows exclusivity comes from the PID file handle's FileShare.Read mode, matching emulator filelock.cpp.
 const WINDOWS_LEASE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  '$avd = $args[0]',
+  `$avd = [System.Environment]::GetEnvironmentVariable('${WINDOWS_LEASE_AVD_PATH_ENV}')`,
+  'if ([string]::IsNullOrWhiteSpace($avd) -or -not [System.IO.Path]::IsPathRooted($avd)) {',
+  `  throw "${WINDOWS_LEASE_AVD_PATH_ENV} must contain an absolute AVD path."`,
+  '}',
+  '$avd = [System.IO.Path]::GetFullPath($avd)',
   '$streams = New-Object System.Collections.Generic.List[System.IDisposable]',
   '$ownedDirs = New-Object System.Collections.Generic.List[string]',
   'try {',
@@ -278,6 +275,19 @@ const WINDOWS_LEASE_SCRIPT = [
   '  }',
   '}'
 ].join('\n');
+
+export function windowsLeaseInvocation(
+  avdPath: string,
+  environment: NodeJS.ProcessEnv = process.env
+): { file: string; args: string[]; options: LockHelperSpawnOptions } {
+  return {
+    file: 'powershell.exe',
+    args: ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_LEASE_SCRIPT],
+    options: {
+      env: { ...environment, [WINDOWS_LEASE_AVD_PATH_ENV]: avdPath }
+    }
+  };
+}
 
 function isProcessClosed(child: ChildProcessWithoutNullStreams): boolean {
   return child.exitCode !== null || child.signalCode !== null;
@@ -329,11 +339,12 @@ async function releaseHelper(child: ChildProcessWithoutNullStreams): Promise<voi
 async function startLockHelper(
   file: string,
   args: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  options: LockHelperSpawnOptions = {}
 ): Promise<Success<{ lock: HeldLock }> | Failure> {
   let child: ChildProcessWithoutNullStreams;
   try {
-    child = spawn(file, args, { shell: false, windowsHide: true, stdio: 'pipe' });
+    child = spawn(file, args, { shell: false, windowsHide: true, stdio: 'pipe', ...options });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return leaseFailure(`Unable to start the AVD lock helper: ${message}`);
@@ -497,11 +508,10 @@ export async function acquireExclusiveAvdLease(
   }
 
   const acquired = process.platform === 'win32'
-    ? await startLockHelper(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_LEASE_SCRIPT, canonicalPath],
-        timeoutMs
-      ).then((result) => result.ok ? ok({ locks: [result.lock] }) : result)
+    ? await (() => {
+        const invocation = windowsLeaseInvocation(canonicalPath);
+        return startLockHelper(invocation.file, invocation.args, timeoutMs, invocation.options);
+      })().then((result) => result.ok ? ok({ locks: [result.lock] }) : result)
     : await acquirePosixLease(canonicalPath, timeoutMs);
   if (!acquired.ok) {
     return acquired;
@@ -705,6 +715,9 @@ export async function resetAvdData(
   }
   if (timedOut()) {
     return timeoutFailure(`The wipe deadline expired after data quarantine; old data remains at ${quarantinePath}.`);
+  }
+  if (!(await lease.isHeld())) {
+    return wipeFailure(`The exclusive AVD lease was lost after data quarantine. Quarantined data was preserved at ${quarantinePath}.`);
   }
   try {
     await rm(quarantinePath, { recursive: true, force: false });

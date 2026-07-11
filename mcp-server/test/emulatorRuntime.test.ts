@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   acquireExclusiveAvdLease,
   openConsolePortReporter,
-  resetAvdData
+  resetAvdData,
+  windowsLeaseInvocation
 } from '../src/android/emulatorRuntime.js';
 
 const temporaryRoots: string[] = [];
@@ -58,7 +59,7 @@ describe('emulator console reporting', () => {
     await opened.reporter.close();
   });
 
-  it('accepts a valid console-port report before the reporting peer closes', async () => {
+  it('keeps a numeric console-port prefix pending until the reporting peer closes', async () => {
     const opened = await openConsolePortReporter(1_000);
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -72,7 +73,36 @@ describe('emulator console reporting', () => {
         opened.reporter.reportedDevice,
         new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 50))
       ]);
-      expect(report).toEqual({ ok: true, consolePort: 5556, deviceId: 'emulator-5556' });
+      expect(report).toBe('pending');
+      socket.end();
+      await expect(opened.reporter.reportedDevice).resolves.toEqual({
+        ok: true,
+        consolePort: 5556,
+        deviceId: 'emulator-5556'
+      });
+    } finally {
+      socket.destroy();
+      await opened.reporter.close();
+    }
+  });
+
+  it('rejects a fragmented console-port report that becomes malformed before close', async () => {
+    const opened = await openConsolePortReporter(1_000);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+
+    const port = Number(opened.reporter.reportArgument.match(/^tcp:(\d+),max=1$/)?.[1]);
+    const socket = createConnection({ host: '127.0.0.1', port });
+
+    try {
+      socket.write('5556');
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      socket.end('0');
+      await expect(opened.reporter.reportedDevice).resolves.toMatchObject({
+        ok: false,
+        classification: 'EMULATOR_BOOT_FAILED',
+        stderrTail: expect.stringContaining('malformed')
+      });
     } finally {
       socket.destroy();
       await opened.reporter.close();
@@ -94,6 +124,20 @@ describe('emulator console reporting', () => {
 });
 
 describe('AVD data reset', () => {
+  it('binds the Windows lease helper to an absolute AVD path through its environment', () => {
+    const avdPath = 'C:\\Users\\tester\\.android\\avd\\Pixel_API_35.avd';
+
+    const invocation = windowsLeaseInvocation(avdPath, { Path: 'C:\\Windows\\System32' });
+
+    expect(invocation.file).toBe('powershell.exe');
+    expect(invocation.args).toContain('-Command');
+    expect(invocation.args).not.toContain(avdPath);
+    expect(invocation.options.env).toMatchObject({
+      Path: 'C:\\Windows\\System32',
+      ANDROIDBUILD_AVD_LEASE_PATH: avdPath
+    });
+  });
+
   it('requires a held exclusive lease before removing any data', async () => {
     const avdPath = await temporaryDirectory();
     await writeFile(join(avdPath, 'config.ini'), 'AvdId=Pixel_API_35\n');
@@ -161,6 +205,32 @@ describe('AVD data reset', () => {
     await expect(readFile(join(root, quarantine!, 'userdata-qemu.img'), 'utf8')).resolves.toBe('userdata');
   });
 
+  it('preserves a one-target quarantine when the lease is lost after the final rename', async () => {
+    const root = await temporaryDirectory();
+    const avdPath = join(root, 'Pixel_API_35.avd');
+    await mkdir(avdPath);
+    await writeFile(join(avdPath, 'config.ini'), 'AvdId=Pixel_API_35\n');
+    await writeFile(join(avdPath, 'userdata-qemu.img'), 'userdata');
+    let checks = 0;
+    const lease = {
+      avdPath,
+      isHeld: async () => {
+        checks += 1;
+        return checks <= 2;
+      },
+      release: async () => undefined
+    };
+
+    await expect(resetAvdData('Pixel_API_35', lease, NO_DEADLINE)).resolves.toMatchObject({
+      ok: false,
+      classification: 'COMMAND_FAILED',
+      stderrTail: expect.stringContaining('Quarantined data was preserved')
+    });
+    const quarantine = (await readdir(root)).find((name) => name.startsWith('.Pixel_API_35.avd.codex-wipe-'));
+    expect(quarantine).toBeDefined();
+    await expect(readFile(join(root, quarantine!, 'userdata-qemu.img'), 'utf8')).resolves.toBe('userdata');
+  });
+
   it('preserves quarantine instead of restoring into a replacement AVD directory', async () => {
     const root = await temporaryDirectory();
     const avdPath = join(root, 'Pixel_API_35.avd');
@@ -216,6 +286,29 @@ describe('AVD data reset', () => {
     const reacquired = await acquireExclusiveAvdLease(avdPath, 1_000);
     expect(reacquired.ok).toBe(true);
     if (reacquired.ok) await reacquired.lease.release();
+  });
+
+  it.runIf(process.platform === 'win32')('binds Windows lease locks to the requested AVD and releases them', async () => {
+    const avdPath = await temporaryDirectory();
+    await writeFile(join(avdPath, 'config.ini'), 'AvdId=Pixel_API_35\n');
+    await writeFile(join(avdPath, 'hardware-qemu.ini'), 'hw.cpu.ncore=4\n');
+    await writeFile(join(avdPath, 'multiinstance.lock'), '');
+
+    const first = await acquireExclusiveAvdLease(avdPath, 1_000);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    await expect(access(join(avdPath, 'snapshot.lock.lock'))).resolves.toBeUndefined();
+    await expect(access(join(avdPath, 'hardware-qemu.ini.lock'))).resolves.toBeUndefined();
+
+    await expect(acquireExclusiveAvdLease(avdPath, 100)).resolves.toMatchObject({
+      ok: false,
+      classification: 'COMMAND_FAILED',
+      stderrTail: expect.stringContaining('exclusive AVD lease')
+    });
+
+    await first.lease.release();
+    await expect(access(join(avdPath, 'snapshot.lock.lock'))).rejects.toThrow();
+    await expect(access(join(avdPath, 'hardware-qemu.ini.lock'))).rejects.toThrow();
   });
 
   it.runIf(process.platform !== 'win32')('refuses deletion after a held lock path loses identity', async () => {

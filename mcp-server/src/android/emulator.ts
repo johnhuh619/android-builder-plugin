@@ -130,16 +130,59 @@ async function signalChildAndWait(child: ChildProcess, dependencies: EmulatorDep
   return await signalChildOnceAndWait(child, 'SIGKILL', dependencies);
 }
 
-async function withAvdMutation<T>(avdName: string, operation: () => Promise<T>): Promise<T> {
-  const previous = avdMutationTails.get(avdName) ?? Promise.resolve();
+async function withAvdMutation<T>(
+  avdName: string,
+  deadline: number,
+  now: () => number,
+  timeoutFailure: () => T,
+  operation: () => Promise<T>
+): Promise<T> {
+  const previousTail = avdMutationTails.get(avdName);
+  const previous = (previousTail ?? Promise.resolve()).catch(() => undefined);
   let release: () => void = () => undefined;
   const turn = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const tail = previous.catch(() => undefined).then(() => turn);
+  const tail = previous.then(() => turn);
   avdMutationTails.set(avdName, tail);
 
-  await previous.catch(() => undefined);
+  const releaseTimedOutTurn = (): T => {
+    release();
+    void tail.then(() => {
+      if (avdMutationTails.get(avdName) === tail) {
+        avdMutationTails.delete(avdName);
+      }
+    });
+    return timeoutFailure();
+  };
+  if (!previousTail) {
+    try {
+      return await operation();
+    } finally {
+      release();
+      if (avdMutationTails.get(avdName) === tail) {
+        avdMutationTails.delete(avdName);
+      }
+    }
+  }
+
+  const remaining = Math.floor(deadline - now());
+  if (remaining <= 0) {
+    return releaseTimedOutTurn();
+  }
+
+  let timeout: NodeJS.Timeout | undefined;
+  const predecessorFinished = await Promise.race([
+    previous.then(() => true),
+    new Promise<false>((resolve) => {
+      timeout = setTimeout(() => resolve(false), remaining);
+    })
+  ]);
+  if (timeout) clearTimeout(timeout);
+  if (!predecessorFinished || now() >= deadline) {
+    return releaseTimedOutTurn();
+  }
+
   try {
     return await operation();
   } finally {
@@ -215,6 +258,12 @@ function deadlineFailure(avdName: string): Failure {
   return fail('EMULATOR_BOOT_FAILED', `ensure emulator ${avdName}`, null, '', `Timed out waiting for ${avdName} to become ready.`);
 }
 
+function wipeDeadlineFailure(avdName: string): Failure {
+  return fail('COMMAND_TIMEOUT', 'wipe emulator', null, '', `Timed out before resetting or launching ${avdName}.`);
+}
+
+type DeadlineFailure = (avdName: string) => Failure;
+
 function remainingProbeOptions(
   dependencies: EmulatorDependencies,
   deadline: number | undefined
@@ -230,11 +279,12 @@ function remainingProbeOptions(
 async function resolveAvd(
   input: EmulatorStatusInput,
   dependencies: EmulatorDependencies,
-  deadline?: number
+  deadline?: number,
+  onDeadline: DeadlineFailure = deadlineFailure
 ): Promise<Success<{ avd: AvdInfo }> | Failure> {
   const options = remainingProbeOptions(dependencies, deadline);
   if (!options) {
-    return deadlineFailure(input.avdName ?? 'requested AVD');
+    return onDeadline(input.avdName ?? 'requested AVD');
   }
   const discovered = await dependencies.listAvds(options);
   if (!discovered.ok) {
@@ -358,11 +408,12 @@ async function getResolvedEmulatorStatus(
   avd: AvdInfo,
   dependencies: EmulatorDependencies,
   deadline?: number,
-  expectedDeviceId?: string
+  expectedDeviceId?: string,
+  onDeadline: DeadlineFailure = deadlineFailure
 ): Promise<Success<EmulatorStatus> | Failure> {
   const listOptions = remainingProbeOptions(dependencies, deadline);
   if (!listOptions) {
-    return deadlineFailure(avd.name);
+    return onDeadline(avd.name);
   }
   const devices = await dependencies.listDevices(listOptions);
   if (!Array.isArray(devices)) {
@@ -378,7 +429,7 @@ async function getResolvedEmulatorStatus(
   for (const device of emulatorDevices) {
     const nameOptions = remainingProbeOptions(dependencies, deadline);
     if (!nameOptions) {
-      return deadlineFailure(avd.name);
+      return onDeadline(avd.name);
     }
     const name = await dependencies.adb(['-s', device.id, 'emu', 'avd', 'name'], nameOptions);
     if (!name.ok) {
@@ -428,7 +479,7 @@ async function getResolvedEmulatorStatus(
 
   const bootOptions = remainingProbeOptions(dependencies, deadline);
   if (!bootOptions) {
-    return deadlineFailure(avd.name);
+    return onDeadline(avd.name);
   }
   const boot = await dependencies.adb(
     ['-s', device.id, 'shell', 'getprop', 'sys.boot_completed'],
@@ -436,12 +487,12 @@ async function getResolvedEmulatorStatus(
   );
   const packageOptions = remainingProbeOptions(dependencies, deadline);
   if (!packageOptions) {
-    return deadlineFailure(avd.name);
+    return onDeadline(avd.name);
   }
   const packages = await dependencies.adb(['-s', device.id, 'shell', 'pm', 'path', 'android'], packageOptions);
   const windowOptions = remainingProbeOptions(dependencies, deadline);
   if (!windowOptions) {
-    return deadlineFailure(avd.name);
+    return onDeadline(avd.name);
   }
   const window = await dependencies.adb(['-s', device.id, 'shell', 'dumpsys', 'window'], windowOptions);
   const bootCompleted = boot.ok && boot.stdout.trim() === '1';
@@ -645,11 +696,11 @@ export async function ensureEmulator(
   input: EnsureEmulatorInput,
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
+  const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
   if (input.avdName.trim().length === 0) {
     return blankAvdNameFailure('ensure emulator');
   }
-  return await withAvdMutation(input.avdName, async () => {
-    const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
+  return await withAvdMutation(input.avdName, deadline, dependencies.now, () => deadlineFailure(input.avdName), async () => {
     const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline);
     if (!avd.ok) {
       return avd;
@@ -695,10 +746,11 @@ export async function stopEmulator(
   input: StopEmulatorInput,
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
+  const deadline = dependencies.now() + STOP_TIMEOUT_MS;
   if (input.avdName.trim().length === 0) {
     return blankAvdNameFailure('stop emulator');
   }
-  return await withAvdMutation(input.avdName, async () => {
+  return await withAvdMutation(input.avdName, deadline, dependencies.now, () => stopTimeoutFailure(null), async () => {
     const owned = ownedEmulators.get(input.avdName);
     if (!owned) {
       return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `No plugin-owned emulator matches AVD ${input.avdName}.`);
@@ -708,7 +760,6 @@ export async function stopEmulator(
       return fail('EMULATOR_NOT_OWNED', 'stop emulator', null, '', `The owned emulator process for ${input.avdName} has exited.`);
     }
 
-    const deadline = dependencies.now() + STOP_TIMEOUT_MS;
     if (!(await signalChildAndWait(owned.child, dependencies))) {
       return fail(
         'COMMAND_FAILED',
@@ -749,6 +800,7 @@ export async function wipeEmulator(
   input: WipeEmulatorInput,
   dependencies: EmulatorDependencies = defaultDependencies()
 ): Promise<Success<EmulatorStatus> | Failure> {
+  const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
   if (input.confirmation !== `WIPE:${input.avdName}`) {
     return fail(
       'DESTRUCTIVE_CONFIRMATION_REQUIRED',
@@ -761,9 +813,8 @@ export async function wipeEmulator(
   if (input.avdName.trim().length === 0) {
     return blankAvdNameFailure('wipe emulator');
   }
-  return await withAvdMutation(input.avdName, async () => {
-    const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
-    const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline);
+  return await withAvdMutation(input.avdName, deadline, dependencies.now, () => wipeDeadlineFailure(input.avdName), async () => {
+    const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline, wipeDeadlineFailure);
     if (!avd.ok) {
       return avd;
     }
@@ -778,7 +829,7 @@ export async function wipeEmulator(
       deleteOwnershipIfChild(input.avdName, existing.child);
     }
 
-    const current = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline);
+    const current = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline, undefined, wipeDeadlineFailure);
     if (!current.ok) {
       return current;
     }
@@ -787,23 +838,38 @@ export async function wipeEmulator(
     }
     const leaseOptions = remainingProbeOptions(dependencies, deadline);
     if (!leaseOptions?.timeoutMs) {
-      return deadlineFailure(input.avdName);
+      return wipeDeadlineFailure(input.avdName);
     }
     const acquired = await dependencies.acquireExclusiveAvdLease(avd.avd.path, leaseOptions.timeoutMs);
     if (!acquired.ok) {
+      if (!remainingProbeOptions(dependencies, deadline)) {
+        return wipeDeadlineFailure(input.avdName);
+      }
       return acquired;
     }
 
     try {
+      if (!remainingProbeOptions(dependencies, deadline)) {
+        return wipeDeadlineFailure(input.avdName);
+      }
       if (!(await acquired.lease.isHeld())) {
         return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
       }
-      const lockedStatus = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline);
+      const lockedStatus = await getResolvedEmulatorStatus(
+        avd.avd,
+        dependencies,
+        deadline,
+        undefined,
+        wipeDeadlineFailure
+      );
       if (!lockedStatus.ok) {
         return lockedStatus;
       }
       if (lockedStatus.state !== 'stopped') {
         return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} became ${lockedStatus.state} before wiping.`);
+      }
+      if (!remainingProbeOptions(dependencies, deadline)) {
+        return wipeDeadlineFailure(input.avdName);
       }
       if (!(await acquired.lease.isHeld())) {
         return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
@@ -823,7 +889,7 @@ export async function wipeEmulator(
     }
 
     if (!remainingProbeOptions(dependencies, deadline)) {
-      return deadlineFailure(input.avdName);
+      return wipeDeadlineFailure(input.avdName);
     }
     return await startAndWait(input, avd.avd, dependencies, deadline);
   });

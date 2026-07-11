@@ -460,6 +460,71 @@ describe('owned emulator lifecycle', () => {
     expect(test.spawned).toHaveLength(1);
   });
 
+  it('expires a queued ensure without starting it and keeps a later mutation behind the active predecessor', async () => {
+    const test = fixture();
+    const readyDevice = { id: 'emulator-5554', state: 'device', isEmulator: true, details: {} };
+    let releaseFirst: () => void = () => undefined;
+    let markFirstDiscovery: () => void = () => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const firstDiscovery = new Promise<void>((resolve) => {
+      markFirstDiscovery = resolve;
+    });
+    let discoveryCalls = 0;
+    let firstFinished = false;
+    let laterOvertookFirst = false;
+    test.dependencies.listAvds = async () => {
+      discoveryCalls += 1;
+      if (discoveryCalls === 1) {
+        markFirstDiscovery();
+        await firstGate;
+      } else if (!firstFinished) {
+        laterOvertookFirst = true;
+      }
+      return ok({ avds: [PIXEL] });
+    };
+    test.dependencies.listDevices = async () => test.spawned.length === 0 ? [] : [readyDevice];
+    test.dependencies.adb = async (args) => {
+      const operation = args.slice(2).join(' ');
+      if (operation === 'emu avd name') return command('Pixel_API_35\nOK\n');
+      if (operation === 'shell getprop sys.boot_completed') return command('1\n');
+      if (operation === 'shell pm path android') return command('package:/system/framework/framework-res.apk\n');
+      if (operation === 'shell dumpsys window') {
+        return command('mShowingLockscreen=false\nmDreamingLockscreen=false\nmAwake=true\n');
+      }
+      return fail('COMMAND_FAILED', 'adb', 1, '', `unexpected args: ${args.join(' ')}`);
+    };
+
+    const first = ensureEmulator({ avdName: PIXEL.name, timeoutMs: 1_000 }, test.dependencies);
+    void first.then(() => {
+      firstFinished = true;
+    });
+    await firstDiscovery;
+    const timedOut = ensureEmulator({ avdName: PIXEL.name, timeoutMs: 10 }, test.dependencies);
+    const third = ensureEmulator({ avdName: PIXEL.name, timeoutMs: 1_000 }, test.dependencies);
+
+    try {
+      const timedOutResult = await Promise.race([
+        timedOut,
+        new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 50))
+      ]);
+      expect(timedOutResult).not.toBe('pending');
+      expect(timedOutResult).toMatchObject({ ok: false, classification: 'EMULATOR_BOOT_FAILED' });
+      expect(discoveryCalls).toBe(1);
+      expect(test.spawned).toHaveLength(0);
+
+      releaseFirst();
+      await expect(first).resolves.toMatchObject({ ok: true, owned: true, state: 'ready' });
+      await expect(third).resolves.toMatchObject({ ok: true, owned: true, state: 'ready' });
+      expect(laterOvertookFirst).toBe(false);
+      expect(discoveryCalls).toBe(2);
+    } finally {
+      releaseFirst();
+      await Promise.allSettled([first, timedOut, third]);
+    }
+  });
+
   it('serializes ensure against wipe for the same AVD', async () => {
     const test = fixture();
     const readyDevice = { id: 'emulator-5554', state: 'device', isEmulator: true, details: {} };
@@ -1026,7 +1091,70 @@ describe('owned emulator lifecycle', () => {
 
     await expect(
       wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies)
-    ).resolves.toMatchObject({ ok: false, classification: 'EMULATOR_BOOT_FAILED' });
+    ).resolves.toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
+    expect(test.spawned).toEqual([]);
+  });
+
+  it('reports a queued wipe deadline before its mutation body starts', async () => {
+    const test = fixture();
+    const readyDevice = { id: 'emulator-5554', state: 'device', isEmulator: true, details: {} };
+    let releaseFirst: () => void = () => undefined;
+    let markFirstDiscovery: () => void = () => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const firstDiscovery = new Promise<void>((resolve) => {
+      markFirstDiscovery = resolve;
+    });
+    let discoveryCalls = 0;
+    test.dependencies.listAvds = async () => {
+      discoveryCalls += 1;
+      if (discoveryCalls === 1) {
+        markFirstDiscovery();
+        await firstGate;
+      }
+      return ok({ avds: [PIXEL] });
+    };
+    test.dependencies.listDevices = async () => test.spawned.length === 0 ? [] : [readyDevice];
+    test.dependencies.adb = async (args) => {
+      const operation = args.slice(2).join(' ');
+      if (operation === 'emu avd name') return command('Pixel_API_35\nOK\n');
+      if (operation === 'shell getprop sys.boot_completed') return command('1\n');
+      if (operation === 'shell pm path android') return command('package:/system/framework/framework-res.apk\n');
+      if (operation === 'shell dumpsys window') {
+        return command('mShowingLockscreen=false\nmDreamingLockscreen=false\nmAwake=true\n');
+      }
+      return fail('COMMAND_FAILED', 'adb', 1, '', `unexpected args: ${args.join(' ')}`);
+    };
+
+    const first = ensureEmulator({ avdName: PIXEL.name, timeoutMs: 1_000 }, test.dependencies);
+    await firstDiscovery;
+    const wiping = wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies);
+
+    try {
+      const result = await Promise.race([
+        wiping,
+        new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 50))
+      ]);
+      expect(result).not.toBe('pending');
+      expect(result).toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
+      expect(discoveryCalls).toBe(1);
+    } finally {
+      releaseFirst();
+      await Promise.allSettled([first, wiping]);
+    }
+  });
+
+  it.each([
+    ['discovery', [0, 10]],
+    ['stopped-state preflight', [0, 1, 10]],
+    ['lease acquisition', [0, 1, 1, 10]]
+  ])('reports a pre-reset wipe deadline during %s', async (_stage, now) => {
+    const test = fixture({ devices: [[]], now });
+
+    await expect(
+      wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies)
+    ).resolves.toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
     expect(test.spawned).toEqual([]);
   });
 
