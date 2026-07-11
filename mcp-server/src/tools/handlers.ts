@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createWriteStream, readFileSync, type WriteStream } from 'node:fs';
 import { adb, listDevices, parseAdbDevices, resolveAdbExecutable, type AdbDevice } from '../android/adb.js';
 import { listAvds } from '../android/avd.js';
+import { ensureEmulator, getEmulatorStatus, stopEmulator, wipeEmulator } from '../android/emulator.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
 import { runAndroidDoctor } from '../environment/androidDoctor.js';
@@ -345,6 +346,36 @@ export async function handleListDevices(): Promise<JsonTextContent> {
   }
 
   return jsonText(ok({ devices: parseAdbDevices(result.stdout) }));
+}
+
+export async function handleListAvds(): Promise<JsonTextContent> {
+  return jsonText(await listAvds());
+}
+
+export async function handleEnsureEmulator(input: {
+  avdName: string;
+  headless?: boolean;
+  coldBoot?: boolean;
+  timeoutMs?: number;
+}): Promise<JsonTextContent> {
+  return jsonText(await ensureEmulator(input));
+}
+
+export async function handleGetEmulatorStatus(input: { avdName: string }): Promise<JsonTextContent> {
+  return jsonText(await getEmulatorStatus(input));
+}
+
+export async function handleStopEmulator(input: { avdName: string }): Promise<JsonTextContent> {
+  return jsonText(await stopEmulator(input));
+}
+
+export async function handleWipeEmulator(input: {
+  avdName: string;
+  confirmation: string;
+  headless?: boolean;
+  timeoutMs?: number;
+}): Promise<JsonTextContent> {
+  return jsonText(await wipeEmulator(input));
 }
 
 async function listSessionDevices(): Promise<AdbDevice[]> {

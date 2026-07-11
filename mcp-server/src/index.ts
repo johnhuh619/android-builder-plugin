@@ -13,14 +13,17 @@ import {
   handleClearAppData,
   handleDetectProject,
   handleDumpUiHierarchy,
+  handleEnsureEmulator,
   handleFindApk,
   handleGetBrowserMirrorStatus,
+  handleGetEmulatorStatus,
   handleFindUiElement,
   handleGetAppModules,
   handleGetDeviceInfo,
   handleGetSessionDefaults,
   handleInstallApk,
   handleLaunchApp,
+  handleListAvds,
   handleListDevices,
   handleListGradleTasks,
   handlePressKey,
@@ -31,12 +34,14 @@ import {
   handleStartBrowserMirror,
   handleStartLogcat,
   handleStopBrowserMirror,
+  handleStopEmulator,
   handleStopLogcat,
   handleSwipe,
   handleTap,
   handleTapElement,
   handleTypeText,
-  handleUninstallApp
+  handleUninstallApp,
+  handleWipeEmulator
 } from './tools/handlers.js';
 
 export function createServer(): McpServer {
@@ -190,6 +195,61 @@ export function createServer(): McpServer {
       inputSchema: {}
     },
     handleListDevices
+  );
+
+  server.registerTool(
+    'list_avds',
+    {
+      description: 'List Android Virtual Device definitions from the local emulator SDK.',
+      inputSchema: {}
+    },
+    handleListAvds
+  );
+
+  server.registerTool(
+    'ensure_emulator',
+    {
+      description: 'Reuse a ready matching emulator or start and own the requested AVD.',
+      inputSchema: {
+        avdName: z.string(),
+        headless: z.boolean().optional(),
+        coldBoot: z.boolean().optional(),
+        timeoutMs: z.number().int().positive().optional()
+      }
+    },
+    handleEnsureEmulator
+  );
+
+  server.registerTool(
+    'get_emulator_status',
+    {
+      description: 'Return readiness and plugin-ownership status for a requested AVD.',
+      inputSchema: { avdName: z.string() }
+    },
+    handleGetEmulatorStatus
+  );
+
+  server.registerTool(
+    'stop_emulator',
+    {
+      description: 'Stop only the plugin-owned emulator for the requested AVD.',
+      inputSchema: { avdName: z.string() }
+    },
+    handleStopEmulator
+  );
+
+  server.registerTool(
+    'wipe_emulator',
+    {
+      description: 'Wipe a stopped AVD only after an exact destructive confirmation.',
+      inputSchema: {
+        avdName: z.string(),
+        confirmation: z.string(),
+        headless: z.boolean().optional(),
+        timeoutMs: z.number().int().positive().optional()
+      }
+    },
+    handleWipeEmulator
   );
 
   server.registerTool(
