@@ -117,6 +117,13 @@ const deferredAndroidTools = [
   'run_android_tests'
 ] as const;
 
+const prohibitedDiscoveryClaims = [
+  'full product parity',
+  'automated pixel comparison',
+  'Play publishing',
+  'WebRTC'
+] as const;
+
 const advanceGateClauses = [
   'Open the next slice only when the current manifest records:',
   'build and launch success;',
@@ -322,9 +329,57 @@ function registeredToolNames(): Set<string> {
   return new Set(Object.keys(server._registeredTools));
 }
 
-// Audit only explicit command/claim contexts. Negated commands and unrelated
-// inline code are intentionally outside this narrow documentation-test boundary.
-function affirmativeToolClaims(content: string): string[] {
+// Known capabilities are classified per sentence/line occurrence. Explicit
+// negative, unavailable, unsupported, and deferred contexts are exclusions.
+function claimContexts(content: string): string[] {
+  return [...content.matchAll(/[^.!?\n]+(?:[.!?]+|$)/g)]
+    .map((match) => match[0].trim())
+    .filter(Boolean);
+}
+
+function normalizeOccurrenceContext(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_]+/g, ' ').trim();
+}
+
+function occurrencePattern(term: string): string {
+  return normalizeOccurrenceContext(term).replace(/\s+/g, '\\s+');
+}
+
+function hasOccurrence(context: string, term: string): boolean {
+  return new RegExp(`(?:^|\\s)${occurrencePattern(term)}(?:$|\\s)`).test(
+    normalizeOccurrenceContext(context)
+  );
+}
+
+function isExplicitlyExcludedOccurrence(context: string, term: string): boolean {
+  const normalized = normalizeOccurrenceContext(context);
+  const occurrence = occurrencePattern(term);
+  const before = `(?:^|\\s)(?:(?:do|does|did|will|would|must|should|can)\\s+not|cannot|never|without|no)(?:\\s+[a-z0-9_]+){0,8}\\s+${occurrence}(?:$|\\s)`;
+  const statusAfter = `(?:^|\\s)${occurrence}(?:\\s+[a-z0-9_]+){0,4}\\s+(?:unavailable|unsupported|deferred|not\\s+(?:available|supported|promised|guaranteed))(?:$|\\s)`;
+  const statusBefore = `(?:^|\\s)(?:unavailable|unsupported|deferred)(?:\\s+[a-z0-9_]+){0,4}\\s+${occurrence}(?:$|\\s)`;
+  return [before, statusAfter, statusBefore].some((pattern) => new RegExp(pattern).test(normalized));
+}
+
+function occurrenceClaimViolations(
+  files: Record<string, string>,
+  terms: readonly string[],
+  label: string
+): string[] {
+  const violations = new Set<string>();
+  for (const [relativePath, content] of Object.entries(files)) {
+    for (const context of claimContexts(content)) {
+      for (const term of terms) {
+        if (hasOccurrence(context, term) && !isExplicitlyExcludedOccurrence(context, term)) {
+          violations.add(`${label} in ${relativePath}: ${term.toLowerCase()}`);
+        }
+      }
+    }
+  }
+  return [...violations];
+}
+
+// Unknown names are intentionally limited to imperative snake_case commands.
+function affirmativeCommandToolClaims(content: string): string[] {
   const pattern = /\b(?:(do|does|did|must|should|can|will)[ \t]+not[ \t]+|(never)[ \t]+)?(?:call|run|use|invoke)[ \t]+`?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`?/gi;
   return [...content.matchAll(pattern)]
     .filter((match) => !match[1] && !match[2])
@@ -335,7 +390,7 @@ function publicToolContractViolations(
   files: Record<string, string>,
   registryTools: Set<string>
 ): string[] {
-  const violations: string[] = [];
+  const violations = occurrenceClaimViolations(files, deferredAndroidTools, 'Deferred tool claim');
   const deferredTools = new Set<string>(deferredAndroidTools);
   const publicContent = Object.values(files).join('\n');
 
@@ -344,10 +399,9 @@ function publicToolContractViolations(
   }
 
   for (const [relativePath, content] of Object.entries(files)) {
-    for (const claim of new Set(affirmativeToolClaims(content))) {
-      if (!registryTools.has(claim)) {
-        const kind = deferredTools.has(claim) ? 'Deferred tool claim' : 'Unregistered Android tool claim';
-        violations.push(`${kind} in ${relativePath}: ${claim}`);
+    for (const claim of new Set(affirmativeCommandToolClaims(content))) {
+      if (!registryTools.has(claim) && !deferredTools.has(claim)) {
+        violations.push(`Unregistered Android tool claim in ${relativePath}: ${claim}`);
       }
     }
   }
@@ -365,16 +419,7 @@ function publicToolContractViolations(
 }
 
 function prohibitedDiscoveryClaimViolations(files: Record<string, string>): string[] {
-  const violations: string[] = [];
-  for (const [relativePath, content] of Object.entries(files)) {
-    const pattern = /\b(?:(do|does|did|will|can|must)[ \t]+not[ \t]+|(never)[ \t]+)?(?:promise(?:s)?|provide(?:s)?|support(?:s)?|deliver(?:s)?|offer(?:s)?|enable(?:s)?)[ \t]+(full[ \t-]+product[ \t-]+parity|automated[ \t-]+pixel[ \t-]+comparison|play[ \t-]+publishing|webrtc)\b/gi;
-    for (const match of content.matchAll(pattern)) {
-      if (!match[1] && !match[2]) {
-        violations.push(`Prohibited discovery claim in ${relativePath}: ${match[3]!.toLowerCase()}`);
-      }
-    }
-  }
-  return violations;
+  return occurrenceClaimViolations(files, prohibitedDiscoveryClaims, 'Prohibited discovery claim');
 }
 
 function advanceGateContractViolations(workflow: string): string[] {
@@ -895,7 +940,11 @@ describe('lean porting skills', () => {
     const files = readTask5PublicFiles();
     files['README.md'] += [
       'The verification state remains `pending`.',
-      'Do not use `snapshot_ui` for this workflow.'
+      'Do not use `snapshot_ui` for this workflow.',
+      'Build Android Apps does not support `snapshot_ui`.',
+      '`snapshot_ui` is unavailable.',
+      'snapshot_ui remains unsupported.',
+      '`snapshot_ui` remains deferred.'
     ].join('\n');
 
     expect(publicToolContractViolations(files, registeredToolNames())).toEqual([]);
@@ -943,5 +992,24 @@ describe('lean porting skills', () => {
         `Expected generic ${field} to be rejected`
       ).not.toEqual([]);
     }
+  });
+
+  it('rejects non-imperative affirmative deferred capability wording', () => {
+    for (const sentence of [
+      'Build Android Apps supports `snapshot_ui`.',
+      'Build Android Apps supports snapshot_ui.'
+    ]) {
+      const files = readTask5PublicFiles();
+      files['README.md'] += `\n${sentence}\n`;
+      expect(publicToolContractViolations(files, registeredToolNames())).toContain(
+        'Deferred tool claim in README.md: snapshot_ui'
+      );
+    }
+  });
+
+  it('rejects affirmative broad discovery wording without a verb whitelist', () => {
+    expect(prohibitedDiscoveryClaimViolations({
+      'README.md': 'Build Android Apps guarantees full product parity.'
+    })).toContain('Prohibited discovery claim in README.md: full product parity');
   });
 });
