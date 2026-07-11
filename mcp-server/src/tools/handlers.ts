@@ -236,6 +236,27 @@ export function buildPackageActionArgs(deviceId: string, action: 'clear' | 'unin
   return ['-s', deviceId, 'uninstall', packageName];
 }
 
+export function buildLaunchAppArgs(deviceId: string, packageName: string, activity?: string): string[] {
+  if (activity) {
+    const component = activity.includes('/') ? activity : `${packageName}/${activity}`;
+    return ['-s', deviceId, 'shell', 'am', 'start', '-W', '-n', component];
+  }
+
+  return [
+    '-s',
+    deviceId,
+    'shell',
+    'monkey',
+    '--pct-syskeys',
+    '0',
+    '-p',
+    packageName,
+    '-c',
+    'android.intent.category.LAUNCHER',
+    '1'
+  ];
+}
+
 export function buildLogcatCaptureArgs(deviceId: string, lines: number): string[] {
   const boundedLines = Math.min(Math.max(Math.trunc(lines), 1), 5_000);
   return ['-s', deviceId, 'logcat', '-d', '-t', String(boundedLines)];
@@ -452,11 +473,12 @@ export async function handleLaunchApp(input: {
   packageName: string;
   activity?: string;
 }): Promise<JsonTextContent> {
-  const args = input.activity
-    ? ['-s', input.deviceId, 'shell', 'am', 'start', '-n', `${input.packageName}/${input.activity}`]
-    : ['-s', input.deviceId, 'shell', 'monkey', '-p', input.packageName, '-c', 'android.intent.category.LAUNCHER', '1'];
-
-  return jsonText(await adb(args, { timeoutMs: 30_000, classificationOnFailure: 'APP_LAUNCH_FAILED' }));
+  return jsonText(
+    await adb(buildLaunchAppArgs(input.deviceId, input.packageName, input.activity), {
+      timeoutMs: 30_000,
+      classificationOnFailure: 'APP_LAUNCH_FAILED'
+    })
+  );
 }
 
 export async function handleClearAppData(input: { deviceId: string; packageName: string }): Promise<JsonTextContent> {

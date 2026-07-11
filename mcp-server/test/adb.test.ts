@@ -1,7 +1,11 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getAdbCommandEnv, parseAdbDevices, resolveAdbExecutable } from '../src/android/adb.js';
-import { buildDeviceInfoArgs, buildPackageActionArgs } from '../src/tools/handlers.js';
+import {
+  buildDeviceInfoArgs,
+  buildLaunchAppArgs,
+  buildPackageActionArgs
+} from '../src/tools/handlers.js';
 
 describe('adb helpers', () => {
   it('parses adb devices -l output with details and emulator metadata', () => {
@@ -99,6 +103,45 @@ describe('ADB command argument builders', () => {
       'emulator-5554',
       'uninstall',
       'com.example.demo'
+    ]);
+  });
+
+  it('launches a package without dispatching physical system-key events', () => {
+    expect(buildLaunchAppArgs('emulator-5554', 'com.example.demo')).toEqual([
+      '-s',
+      'emulator-5554',
+      'shell',
+      'monkey',
+      '--pct-syskeys',
+      '0',
+      '-p',
+      'com.example.demo',
+      '-c',
+      'android.intent.category.LAUNCHER',
+      '1'
+    ]);
+  });
+
+  it('waits for an explicitly selected activity without resolving it', () => {
+    expect(buildLaunchAppArgs('emulator-5554', 'com.example.demo', '.MainActivity')).toEqual([
+      '-s',
+      'emulator-5554',
+      'shell',
+      'am',
+      'start',
+      '-W',
+      '-n',
+      'com.example.demo/.MainActivity'
+    ]);
+    expect(buildLaunchAppArgs('emulator-5554', 'com.example.demo', 'com.example.demo/.MainActivity')).toEqual([
+      '-s',
+      'emulator-5554',
+      'shell',
+      'am',
+      'start',
+      '-W',
+      '-n',
+      'com.example.demo/.MainActivity'
     ]);
   });
 });
