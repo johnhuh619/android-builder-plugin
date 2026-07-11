@@ -1,5 +1,9 @@
 # Build Android Apps Porting Ready Implementation Plan
 
+> **Status: Superseded on 2026-07-11.** Tasks 6 through 14 must not be
+> executed. Continue with
+> `docs/superpowers/plans/2026-07-11-build-android-apps-lean-porting-core.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Turn `build-android-apps` into a verified native iOS-to-Android porting plugin that can scaffold a Jetpack Compose target, own an emulator/build/runtime loop, automate fresh UI state, compare visual evidence, and guide conditional Liquid Glass and Media3 translations.

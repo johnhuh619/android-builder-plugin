@@ -1,6 +1,6 @@
 # Build Android Apps Lean Porting Core Design
 
-Status: Approved in conversation; awaiting written-spec review
+Status: Approved for implementation
 Date: 2026-07-11
 
 ## Goal
