@@ -2,9 +2,127 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { createServer } from '../src/index.js';
 import { SCAFFOLD_VERSIONS } from '../src/project/scaffold.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+const task5PublicPaths = [
+  'skills/ios-to-android-port/SKILL.md',
+  'skills/ios-to-android-port/references/workflow.md',
+  'skills/ios-to-android-port/references/port-manifest.md',
+  'docs/porting/build-ios-apps-cooperation.md',
+  'README.md',
+  '.codex-plugin/plugin.json'
+] as const;
+
+const requiredRouteLines = [
+  'source inventory',
+  '-> Build iOS Apps capture or supplied-screenshot fallback',
+  '-> app-owned/platform-owned split',
+  '-> outputDir port manifest',
+  '-> one vertical slice',
+  '-> Android doctor/project/session/emulator',
+  '-> Compose/refactor/conditional-glass implementation',
+  '-> build/install/launch',
+  '-> screenshot and fresh hierarchy',
+  '-> representative interaction and second evidence state',
+  '-> intentional-difference record',
+  '-> next slice only after evidence review'
+] as const;
+
+const requiredRouteGateMarkers = [
+  'Inventory reachable source screens',
+  'When Build iOS Apps is installed',
+  'Record the app-owned/platform-owned split before implementation.',
+  'Create the lightweight manifest below the session `outputDir`.',
+  'Select exactly one vertical slice',
+  'Use [android-project-scaffolding]',
+  'Implement the slice with [android-compose-ui-patterns]',
+  'call `assemble_debug`, `find_apk`, `install_apk`, and `launch_app` separately',
+  'Recreate the initial state, then call `screenshot` and `dump_ui_hierarchy`',
+  'Exercise one representative interaction',
+  'Review both Android states against their source evidence.'
+] as const;
+
+const portManifestTemplate = `portVersion: 1
+portId: dokilabs-settings-detail
+source:
+  root: /absolute/path/to/frontend2/IOS
+  evidenceMode: build-ios-apps # or supplied-screenshots
+  device: iPhone simulator name
+target:
+  root: /absolute/path/to/temporary/android/project
+  avdName: phase2_api36
+  orientation: portrait
+  locale: ko-KR
+  theme: light
+  fontScale: 1.0
+slices:
+  - id: settings-detail
+    sourceFiles: []
+    sourceStates:
+      - id: settings-detail-initial
+        artifact: /absolute/path/to/source-initial.png
+      - id: settings-detail-scrolled
+        artifact: /absolute/path/to/source-scrolled.png
+    appOwned:
+      layout: []
+      color: []
+      typography: []
+      content: []
+      motion: []
+    platformOwned: []
+    implementationFiles: []
+    interactions: []
+    liquidGlass: not-present # not-present | required | fallback
+    verification:
+      build: pending
+      launch: pending
+      initialArtifact: null
+      interactedArtifact: null
+      hierarchyArtifacts: []
+    intentionalDifferences: []`;
+
+const installedCooperationPath =
+  'SwiftUI source -> Simulator evidence -> port manifest -> Compose target -> Android evidence';
+const suppliedEvidenceCooperationPath =
+  'SwiftUI source + supplied screenshots/state notes -> port manifest -> Compose target -> Android evidence';
+
+const requiredPublicAndroidTools = [
+  'android_doctor',
+  'scaffold_compose_app',
+  'set_session_defaults',
+  'detect_project',
+  'assemble_debug',
+  'find_apk',
+  'ensure_emulator',
+  'install_apk',
+  'launch_app',
+  'screenshot',
+  'dump_ui_hierarchy',
+  'find_ui_element',
+  'tap_element',
+  'type_text',
+  'swipe',
+  'press_key'
+] as const;
+
+const deferredAndroidTools = [
+  'compare_screenshots',
+  'record_screen',
+  'snapshot_ui',
+  'wait_for_ui',
+  'build_install_launch',
+  'run_android_tests'
+] as const;
+
+const prohibitedDiscoveryClaims = [
+  'full product parity',
+  'automated pixel comparison',
+  'Play publishing',
+  'WebRTC'
+] as const;
 
 function skillPath(name: string, relativePath = 'SKILL.md'): string {
   return resolve(repositoryRoot, 'skills', name, relativePath);
@@ -12,6 +130,10 @@ function skillPath(name: string, relativePath = 'SKILL.md'): string {
 
 function readSkill(name: string, relativePath = 'SKILL.md'): string {
   return readFileSync(skillPath(name, relativePath), 'utf8');
+}
+
+function readRepositoryFile(relativePath: string): string {
+  return readFileSync(resolve(repositoryRoot, relativePath), 'utf8');
 }
 
 function expectReferenceLinksToExist(name: string): void {
@@ -60,12 +182,204 @@ function expectContractClausesInOrder(markdown: string, clauses: string[]): void
   }
 }
 
+function codeFenceContents(markdown: string, language: string): string[] {
+  return [...markdown.matchAll(/^```([A-Za-z0-9_-]+)[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```[^\S\r\n]*$/gm)]
+    .filter((match) => match[1] === language)
+    .map((match) => match[2]!.replace(/\r\n/g, '\n').trim());
+}
+
 function textFenceLines(markdown: string): string[] {
-  const match = markdown.match(/```text\s*\n([\s\S]*?)\n```/);
-  if (!match) {
+  const fence = codeFenceContents(markdown, 'text')[0];
+  if (!fence) {
     throw new Error('Expected a text code fence');
   }
-  return match[1]!.trim().split(/\r?\n/);
+  return fence.split('\n');
+}
+
+function markdownOrderedListItems(markdown: string): Array<{ number: number; text: string }> {
+  return [...markdown.matchAll(/^(\d+)\.\s+(.+)$/gm)].map((match) => ({
+    number: Number(match[1]),
+    text: match[2]!
+  }));
+}
+
+function markdownLinkTargets(markdown: string): string[] {
+  return [...markdown.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)].map((match) => {
+    const rawTarget = match[1]!.trim().split(/\s+["']/)[0]!;
+    const target = rawTarget.startsWith('<') && rawTarget.endsWith('>')
+      ? rawTarget.slice(1, -1)
+      : rawTarget;
+    return target.split('#')[0]!;
+  });
+}
+
+function markdownHeadings(markdown: string, level: number): string[] {
+  const prefix = '#'.repeat(level);
+  return [...markdown.matchAll(new RegExp(`^${prefix}\\s+(.+)$`, 'gm'))].map(
+    (match) => match[1]!.trim()
+  );
+}
+
+function readTask5PublicFiles(): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (const relativePath of task5PublicPaths) {
+    files[relativePath] = readRepositoryFile(relativePath);
+  }
+  return files;
+}
+
+function expectLocalMarkdownLinksToExist(relativePath: string): void {
+  const sourcePath = resolve(repositoryRoot, relativePath);
+  for (const target of markdownLinkTargets(readRepositoryFile(relativePath))) {
+    if (!target || target.startsWith('#') || /^[a-z][a-z0-9+.-]*:/i.test(target)) {
+      continue;
+    }
+
+    expect(
+      existsSync(resolve(dirname(sourcePath), target)),
+      `Missing local Markdown target ${target} from ${relativePath}`
+    ).toBe(true);
+  }
+}
+
+function requiredRouteContractViolations(markdown: string): string[] {
+  const violations: string[] = [];
+  let route: string;
+
+  try {
+    route = markdownSection(markdown, 'Required Route');
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
+
+  const routeFences = codeFenceContents(route, 'text');
+  if (routeFences.length !== 1) {
+    violations.push(`Required Route must contain exactly one text fence; found ${routeFences.length}.`);
+  } else {
+    const actualRouteLines = routeFences[0]!.split('\n');
+    if (
+      actualRouteLines.length !== requiredRouteLines.length ||
+      actualRouteLines.some((line, index) => line !== requiredRouteLines[index])
+    ) {
+      violations.push('Required Route text fence must match the approved sequence.');
+    }
+  }
+
+  const gates = markdownOrderedListItems(route);
+  if (gates.length !== requiredRouteGateMarkers.length) {
+    violations.push(`Required Route must contain exactly 11 numbered gates; found ${gates.length}.`);
+  }
+
+  for (const [index, marker] of requiredRouteGateMarkers.entries()) {
+    const gate = gates[index];
+    if (!gate || gate.number !== index + 1) {
+      violations.push(`Required Route gate ${index + 1} is missing or out of order.`);
+      continue;
+    }
+    if (!normalizeProse(gate.text).includes(normalizeProse(marker))) {
+      violations.push(`Required Route gate ${index + 1} is missing marker: ${marker}`);
+    }
+  }
+
+  return violations;
+}
+
+function portManifestContractViolations(markdown: string): string[] {
+  const violations: string[] = [];
+  const yamlFences = codeFenceContents(markdown, 'yaml');
+
+  if (yamlFences.length !== 1) {
+    violations.push(`Port manifest reference must contain exactly one YAML fence; found ${yamlFences.length}.`);
+  } else if (yamlFences[0] !== portManifestTemplate) {
+    violations.push('Port manifest YAML fence must match the complete approved template.');
+  }
+
+  const locationClauses = [
+    'Create the manifest at `<outputDir>/ports/<portId>/port-manifest.yaml` by default, where `outputDir` is the explicit session output directory.',
+    'Do not place a manifest in either product repository unless the user asks.'
+  ];
+  const normalizedMarkdown = normalizeProse(markdown);
+  for (const clause of locationClauses) {
+    if (!normalizedMarkdown.includes(normalizeProse(clause))) {
+      violations.push(`Port manifest storage rule is missing: ${clause}`);
+    }
+  }
+
+  return violations;
+}
+
+function registeredToolNames(): Set<string> {
+  const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
+  return new Set(Object.keys(server._registeredTools));
+}
+
+function inlineLowercaseIdentifiers(markdown: string): Set<string> {
+  return new Set(
+    [...markdown.matchAll(/`([a-z][a-z0-9]*(?:_[a-z0-9]+)*)`/g)].map(
+      (match) => match[1]!
+    )
+  );
+}
+
+function containsIdentifier(content: string, identifier: string): boolean {
+  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`).test(content);
+}
+
+function publicToolContractViolations(
+  files: Record<string, string>,
+  registryTools: Set<string>
+): string[] {
+  const violations: string[] = [];
+  const referencedTools = new Set<string>();
+  const deferredTools = new Set<string>(deferredAndroidTools);
+
+  if (registryTools.size !== 38) {
+    violations.push(`Expected exactly 38 registered MCP tools; found ${registryTools.size}.`);
+  }
+
+  for (const [relativePath, content] of Object.entries(files)) {
+    for (const deferredTool of deferredAndroidTools) {
+      if (containsIdentifier(content, deferredTool)) {
+        violations.push(`Deferred tool claim in ${relativePath}: ${deferredTool}`);
+      }
+    }
+
+    for (const identifier of inlineLowercaseIdentifiers(content)) {
+      if (deferredTools.has(identifier)) {
+        continue;
+      }
+      referencedTools.add(identifier);
+      if (!registryTools.has(identifier)) {
+        violations.push(`Unknown Android tool reference in ${relativePath}: ${identifier}`);
+      }
+    }
+  }
+
+  for (const requiredTool of requiredPublicAndroidTools) {
+    if (!referencedTools.has(requiredTool)) {
+      violations.push(`Missing current Android tool reference: ${requiredTool}`);
+    }
+  }
+
+  return violations;
+}
+
+function normalizeDiscoveryText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function prohibitedDiscoveryClaimViolations(files: Record<string, string>): string[] {
+  const violations: string[] = [];
+  for (const [relativePath, content] of Object.entries(files)) {
+    const normalizedContent = normalizeDiscoveryText(content);
+    for (const claim of prohibitedDiscoveryClaims) {
+      if (normalizedContent.includes(normalizeDiscoveryText(claim))) {
+        violations.push(`Prohibited discovery claim in ${relativePath}: ${claim}`);
+      }
+    }
+  }
+  return violations;
 }
 
 describe('lean porting skills', () => {
@@ -329,31 +643,247 @@ describe('lean porting skills', () => {
     ]);
   });
 
-  it('routes one evidence-backed iOS-to-Android vertical slice', () => {
-    const skill = readSkill('ios-to-android-port');
-    for (const term of [
-      'Build iOS Apps', 'supplied screenshots', 'outputDir', 'vertical slice',
-      'android-project-scaffolding', 'android-compose-ui-patterns',
-      'android-compose-view-refactor', 'android-liquid-glass-porting',
-      'android_doctor', 'scaffold_compose_app', 'ensure_emulator',
-      'assemble_debug', 'find_apk', 'install_apk', 'launch_app',
-      'screenshot', 'dump_ui_hierarchy', 'swipe', 'intentional differences'
-    ]) {
-      expect(skill).toContain(term);
-    }
-    expectReferenceLinksToExist('ios-to-android-port');
+  it('enforces the exact Required Route and its eleven numbered gates', () => {
+    expect(requiredRouteContractViolations(readSkill('ios-to-android-port'))).toEqual([]);
   });
 
-  it('advertises lean porting without claiming deferred tools', () => {
-    const manifest = readFileSync(resolve(repositoryRoot, '.codex-plugin/plugin.json'), 'utf8');
-    const readme = readFileSync(resolve(repositoryRoot, 'README.md'), 'utf8');
-    expect(manifest).toContain('iOS-to-Android');
-    expect(readme).toContain('Lean Porting Core');
-    for (const deferred of [
-      'compare_screenshots', 'record_screen', 'build_install_launch',
-      'run_android_tests'
-    ]) {
-      expect(readme).not.toContain(`\`${deferred}\``);
+  it('keeps the complete exact port manifest template and storage boundary', () => {
+    const manifestReference = readSkill(
+      'ios-to-android-port',
+      'references/port-manifest.md'
+    );
+
+    expect(portManifestContractViolations(manifestReference)).toEqual([]);
+  });
+
+  it('documents installed and supplied-evidence cooperation with platform ownership', () => {
+    const skill = readSkill('ios-to-android-port');
+    const workflow = readSkill('ios-to-android-port', 'references/workflow.md');
+    const cooperation = readRepositoryFile('docs/porting/build-ios-apps-cooperation.md');
+
+    expect(codeFenceContents(markdownSection(workflow, 'Cooperative Paths'), 'text')).toEqual([
+      installedCooperationPath,
+      suppliedEvidenceCooperationPath
+    ]);
+    expect(codeFenceContents(markdownSection(cooperation, 'Installed Path'), 'text')).toEqual([
+      installedCooperationPath
+    ]);
+    expect(
+      codeFenceContents(markdownSection(cooperation, 'Supplied-Evidence Path'), 'text')
+    ).toEqual([suppliedEvidenceCooperationPath]);
+
+    expectContractClauses(skill, [
+      'When Build iOS Apps is installed, hand all Xcode and Simulator capture to it.',
+      'When it is unavailable, require SwiftUI source plus supplied screenshots and state notes; do not replace that fallback with direct Xcode or Simulator commands.',
+      'Build iOS Apps owns iOS build, launch, Simulator navigation, and source evidence.',
+      'Build Android Apps owns Compose, Gradle, ADB, emulator work, Android evidence, and Android-native substitutions.',
+      'Neither plugin silently edits the other platform.'
+    ]);
+    expectContractClauses(workflow, [
+      'Build iOS Apps owns Xcode and Simulator operations, including source build, launch, navigation, and capture.',
+      'The unavailable path begins only when the user supplies screenshots and state notes for the named source states; missing interaction evidence blocks that slice.',
+      'Build Android Apps owns the Compose target, Gradle, ADB, emulator lifecycle, Android evidence, and Android-native substitutions.',
+      'Neither plugin silently changes files owned by the other platform; a requested cross-platform edit is handed to the owning plugin as a separate task.'
+    ]);
+    expectContractClauses(cooperation, [
+      'The fallback requires user-supplied screenshots and state notes for the initial state and one representative interaction state.',
+      'Build Android Apps does not replace the missing plugin with raw Xcode, Simulator, or test-runner capture.',
+      'Neither plugin silently edits the other platform.',
+      'Build Android Apps treats the iOS tree as read-only.'
+    ]);
+  });
+
+  it('audits every Task 5 Android tool claim against the actual 38-tool registry', () => {
+    const registryTools = registeredToolNames();
+
+    expect(registryTools.size).toBe(38);
+    expect(publicToolContractViolations(readTask5PublicFiles(), registryTools)).toEqual([]);
+  });
+
+  it('keeps Task 5 cross-skill, reference, and cooperation links live', () => {
+    const skillLinks = markdownLinkTargets(readSkill('ios-to-android-port'));
+    const workflowLinks = markdownLinkTargets(
+      readSkill('ios-to-android-port', 'references/workflow.md')
+    );
+    const readmeLinks = markdownLinkTargets(readRepositoryFile('README.md'));
+
+    expect(skillLinks).toEqual(expect.arrayContaining([
+      'references/workflow.md',
+      'references/port-manifest.md',
+      '../android-project-scaffolding/SKILL.md',
+      '../android-compose-ui-patterns/SKILL.md',
+      '../android-compose-view-refactor/SKILL.md',
+      '../android-liquid-glass-porting/SKILL.md',
+      '../android-debugger-agent/SKILL.md'
+    ]));
+    expect(workflowLinks).toContain('port-manifest.md');
+    expect(readmeLinks).toEqual(expect.arrayContaining([
+      'docs/porting/build-ios-apps-cooperation.md',
+      'skills/ios-to-android-port/SKILL.md',
+      'skills/android-project-scaffolding/SKILL.md',
+      'skills/android-compose-ui-patterns/SKILL.md',
+      'skills/android-compose-view-refactor/SKILL.md',
+      'skills/android-liquid-glass-porting/SKILL.md',
+      'skills/android-debugger-agent/SKILL.md',
+      'skills/android-emulator-browser/SKILL.md'
+    ]));
+
+    for (const relativePath of task5PublicPaths) {
+      if (relativePath.endsWith('.md')) {
+        expectLocalMarkdownLinksToExist(relativePath);
+      }
+    }
+  });
+
+  it('parses base plugin metadata and required discovery keywords', () => {
+    const manifestText = readRepositoryFile('.codex-plugin/plugin.json');
+    const manifest = JSON.parse(manifestText) as {
+      version?: unknown;
+      description?: unknown;
+      keywords?: unknown;
+    };
+
+    expect(manifest.version).toBe('0.1.0');
+    expect(Array.isArray(manifest.keywords)).toBe(true);
+    expect(manifest.keywords).toEqual(expect.arrayContaining([
+      'ios-to-android',
+      'swiftui',
+      'liquid-glass'
+    ]));
+    expectContractClauses(String(manifest.description), [
+      'native Jetpack Compose',
+      'evidence-backed iOS-to-Android'
+    ]);
+    expect(prohibitedDiscoveryClaimViolations({
+      '.codex-plugin/plugin.json': manifestText
+    })).toEqual([]);
+  });
+
+  it('keeps README discovery, quick starts, and Phase 1/2 history in lean scope', () => {
+    const readme = readRepositoryFile('README.md');
+    const levelTwoHeadings = markdownHeadings(readme, 2);
+    const focusedSkills = markdownSection(readme, 'Focused Skills');
+    const portingQuickStart = markdownSection(readme, 'Porting Quick Start');
+    const newProjectQuickStart = markdownSection(readme, 'New Project Quick Start');
+    const phaseCompatibility = markdownSection(readme, 'Phase Compatibility');
+
+    expect(levelTwoHeadings[0]).toBe('Lean Porting Core');
+    expect(levelTwoHeadings).toEqual(expect.arrayContaining([
+      'Focused Skills',
+      'Porting Quick Start',
+      'New Project Quick Start',
+      'Phase Compatibility'
+    ]));
+    expect(markdownLinkTargets(readme)).toContain(
+      'docs/porting/build-ios-apps-cooperation.md'
+    );
+    expectContractClauses(focusedSkills, [
+      'Lean Porting Core is organized around five focused skills:',
+      'Existing runtime skills remain available:',
+      'Android debugger agent',
+      'Android emulator browser'
+    ]);
+    expect(codeFenceContents(portingQuickStart, 'text')).toHaveLength(1);
+    expectContractClauses(portingQuickStart, [
+      'Provide the SwiftUI source root, an isolated Android destination',
+      'Use Build iOS Apps for source capture when available; otherwise use my supplied screenshots and state notes.',
+      'stop for review after the initial and interacted Android evidence states.'
+    ]);
+    expect(codeFenceContents(newProjectQuickStart, 'text')).toHaveLength(1);
+    expectContractClauses(newProjectQuickStart, [
+      'Provide a missing or empty destination, project name, application ID, explicit AVD, and session `outputDir`.',
+      'Use Build Android Apps to scaffold a native Compose app',
+      'It does not create a port manifest or require iOS evidence.'
+    ]);
+    expectContractClauses(phaseCompatibility, [
+      'Phase 1 established the debugger core:',
+      'Phase 2 added validated session defaults',
+      'The earlier Phase 2 expansion plans remain historical compatibility records.'
+    ]);
+    expect(prohibitedDiscoveryClaimViolations({ 'README.md': readme })).toEqual([]);
+  });
+
+  it('requires two fresh evidence states and reviewed differences before advance', () => {
+    const skill = readSkill('ios-to-android-port');
+    const workflow = readSkill('ios-to-android-port', 'references/workflow.md');
+    const route = markdownSection(skill, 'Required Route');
+    const stopRules = markdownSection(skill, 'Ownership And Stop Rules');
+    const advanceGate = markdownSection(workflow, 'Advance Gate');
+
+    expectContractClausesInOrder(route, [
+      'Recreate the initial state, then call `screenshot` and `dump_ui_hierarchy` to new artifact paths. The hierarchy must be fresh for this state.',
+      'Exercise one representative interaction',
+      'Capture a second `screenshot` and a second fresh `dump_ui_hierarchy` at new paths.',
+      'Record accepted Android substitutions and all intentional differences with reasons.',
+      'do not claim the next slice until the evidence and differences are reviewed.'
+    ]);
+    expectContractClauses(stopRules, [
+      'Require build and launch success, the initial screenshot plus fresh hierarchy, the representative interaction plus second screenshot and fresh hierarchy, and reviewed intentional differences before opening another slice.'
+    ]);
+    expectContractClausesInOrder(advanceGate, [
+      'Open the next slice only when the current manifest records:',
+      'build and launch success;',
+      'the initial Android screenshot and fresh hierarchy;',
+      'the representative interaction and resulting screenshot plus fresh hierarchy;',
+      'reviewed intentional differences, including Android-native substitutions.'
+    ]);
+  });
+
+  it('rejects a removed Required Route gate even when its token remains elsewhere', () => {
+    const mutated = readSkill('ios-to-android-port').replace(
+      '-> outputDir port manifest\n',
+      ''
+    );
+
+    expect(requiredRouteContractViolations(mutated)).toContain(
+      'Required Route text fence must match the approved sequence.'
+    );
+  });
+
+  it('rejects reordered Required Route gates', () => {
+    const mutated = readSkill('ios-to-android-port').replace(
+      '-> Compose/refactor/conditional-glass implementation\n-> build/install/launch\n',
+      '-> build/install/launch\n-> Compose/refactor/conditional-glass implementation\n'
+    );
+
+    expect(requiredRouteContractViolations(mutated)).toContain(
+      'Required Route text fence must match the approved sequence.'
+    );
+  });
+
+  it('rejects removed or changed manifest fields', () => {
+    const manifestReference = readSkill(
+      'ios-to-android-port',
+      'references/port-manifest.md'
+    );
+    const mutations = [
+      manifestReference.replace('      motion: []\n', ''),
+      manifestReference.replace('  fontScale: 1.0\n', '  fontScale: 1.25\n')
+    ];
+
+    for (const mutated of mutations) {
+      expect(portManifestContractViolations(mutated)).toContain(
+        'Port manifest YAML fence must match the complete approved template.'
+      );
+    }
+  });
+
+  it('rejects every deferred tool claim across every Task 5 public file', () => {
+    const baselineFiles = readTask5PublicFiles();
+    const registryTools = registeredToolNames();
+
+    for (const relativePath of task5PublicPaths) {
+      for (const deferredTool of deferredAndroidTools) {
+        const mutatedFiles = {
+          ...baselineFiles,
+          [relativePath]: `${baselineFiles[relativePath]}\nUse \`${deferredTool}\` for this port.\n`
+        };
+
+        expect(
+          publicToolContractViolations(mutatedFiles, registryTools),
+          `Expected ${deferredTool} in ${relativePath} to be rejected`
+        ).toContain(`Deferred tool claim in ${relativePath}: ${deferredTool}`);
+      }
     }
   });
 });
