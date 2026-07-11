@@ -1,6 +1,6 @@
 {
   "name": "build-android-apps",
-  "version": "0.1.0",
+  "version": "0.1.0+codex.20260711221454",
   "description": "Scaffold native Jetpack Compose apps and guide evidence-backed iOS-to-Android vertical-slice ports with Gradle, ADB, emulator, screenshot, and UIAutomator workflows.",
   "author": {
     "name": "Jaewon Heo"
