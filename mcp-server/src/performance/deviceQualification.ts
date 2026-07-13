@@ -531,7 +531,7 @@ export function parseLockedState(stdout: string): boolean | null {
     'mKeyguardShowing',
     'isKeyguardShowing'
   ]);
-  const dreamValues = booleanPropertyValues(stdout, ['mDreamingLockscreen', 'mShowingDream']);
+  const dreamValues = booleanPropertyValues(stdout, ['mDreamingLockscreen', 'mShowingDream', 'mAodShowing']);
   const allValues = [...keyguardValues, ...dreamValues];
 
   if (allValues.includes(true)) {
@@ -544,9 +544,10 @@ export function parseThermalState(stdout: string): DeviceThermalState | null {
   const states: DeviceThermalState[] = [];
   for (const match of stdout.matchAll(/(?:mStatus|thermal\s+status)\s*[:=]\s*(\d+)/gi)) {
     const state = thermalStateFromRank(Number(match[1]));
-    if (state) {
-      states.push(state);
+    if (!state) {
+      return null;
     }
+    states.push(state);
   }
   for (const match of stdout.matchAll(/(?:mStatus|thermal\s+status)\s*[:=]\s*(NONE|LIGHT|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN)/gi)) {
     states.push(match[1]!.toUpperCase() as DeviceThermalState);

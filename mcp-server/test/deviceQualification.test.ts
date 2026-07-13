@@ -306,6 +306,39 @@ describe('performance device qualification', () => {
     });
   });
 
+  it('blocks an always-on-display device even when the keyguard is reported hidden', async () => {
+    const responses = defaultResponses();
+    responses[2] = command('mKeyguardShowing=false\nmAodShowing=true\nmAwake=true\n');
+    const test = fixture({ responses });
+
+    const result = await qualifyDevice({ deviceId: DEVICE_ID, policy: policy() }, test.dependencies);
+
+    expect(result).toMatchObject({
+      status: 'blocked',
+      violations: [expect.objectContaining({ code: 'locked' })]
+    });
+  });
+
+  it('fails qualification when a thermal dump includes an unrecognized status', async () => {
+    const responses = defaultResponses();
+    responses[3] = command(
+      'Temperature{mValue=35.0, mType=0, mName=CPU, mStatus=0}\nTemperature{mValue=37.0, mType=0, mName=GPU, mStatus=7}\n'
+    );
+    const test = fixture({ responses });
+
+    const result = await qualifyDevice({ deviceId: DEVICE_ID, policy: policy() }, test.dependencies);
+
+    expect(result).toMatchObject({
+      status: 'failed',
+      failureKind: 'parse',
+      failure: {
+        ok: false,
+        classification: 'COMMAND_FAILED',
+        stderrTail: expect.stringContaining('Unable to parse device thermal state')
+      }
+    });
+  });
+
   it('blocks a locked snapshot as a measurement policy failure', () => {
     const result = qualifyDeviceSnapshot(snapshot({ locked: true }), policy());
 
