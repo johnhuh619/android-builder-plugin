@@ -10,6 +10,12 @@ const WRAPPER_PROPERTIES = join('gradle', 'wrapper', 'gradle-wrapper.properties'
 const CATALOG_PATH = join('gradle', 'libs.versions.toml');
 const PERFORMANCE_CONFIG_PATH = join('.android-performance', 'config.json');
 const MAX_TEXT_FILE_BYTES = 4 * 1024 * 1024;
+// Worst case: fixed project reads plus one directory, two DSL candidates, and one source read per module.
+const MAX_INCLUDED_MODULES = 32;
+const BASE_INSPECTION_PATH_OPERATIONS = 15;
+const MAX_PATH_OPERATIONS_PER_INCLUDED_MODULE = 4;
+const MAX_INSPECTION_PATH_OPERATIONS = BASE_INSPECTION_PATH_OPERATIONS +
+  MAX_PATH_OPERATIONS_PER_INCLUDED_MODULE * MAX_INCLUDED_MODULES;
 
 export type GradleDsl = 'kts' | 'groovy';
 export type PerformancePathKind = 'file' | 'directory';
@@ -242,6 +248,10 @@ export function inspectPerformanceGradle(input: {
     }
 
     const settings = inspectExactlyOneDslFile(root, SETTINGS_FILES, snapshots, 'settings');
+    const settingsFile = inspectGradleFile(root, settings.path);
+    const settingsLayout = parseStaticSettings(settingsFile);
+    requireInspectionPathBudget(settingsLayout.includedModules.length);
+
     const rootBuild = inspectExactlyOneDslFile(root, BUILD_FILES, snapshots, 'root build');
     const wrapper = requireRegularFile(root, join(root, WRAPPER_PROPERTIES), snapshots, 'MISSING_GRADLE_WRAPPER');
     const wrapperText = readPerformancePathText(root, wrapper.path);
@@ -251,9 +261,7 @@ export function inspectPerformanceGradle(input: {
     snapshots.push(wrapperText.snapshot);
     const gradleVersion = parseWrapperVersion(wrapperText.text);
 
-    const settingsFile = inspectGradleFile(root, settings.path);
     const rootBuildFile = inspectGradleFile(root, rootBuild.path);
-    const settingsLayout = parseStaticSettings(settingsFile);
     const rootAgp = resolveRootAgp(root, rootBuildFile, snapshots);
 
     const moduleDirectories = settingsLayout.includedModules.map((projectPath) => {
@@ -353,52 +361,67 @@ function literalGradleProperty(
   if (matching.length !== 1) {
     return null;
   }
-  const body = lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex);
-  const values: string[] = [];
-  let depth = 0;
-  let statementStart = true;
-  for (let index = 0; index < body.length; index += 1) {
-    const token = body[index];
-    if (depth === 0 && (token?.kind === 'newline' || token?.value === ';')) {
-      statementStart = true;
-      continue;
-    }
-    if (token?.value === '{') {
-      depth += 1;
-      statementStart = false;
-      continue;
-    }
-    if (token?.value === '}') {
-      depth -= 1;
-      statementStart = false;
-      continue;
-    }
-    if (depth !== 0) {
-      continue;
-    }
-    if (token?.kind !== 'identifier' || token.value !== propertyName) {
-      statementStart = false;
-      continue;
-    }
-    if (!statementStart) {
-      return null;
-    }
-    let valueIndex = index + 1;
-    if (body[valueIndex]?.value === '=') {
-      valueIndex += 1;
-    }
-    const value = body[valueIndex];
-    if (value?.kind !== 'string' || value.interpolated) {
-      return null;
-    }
-    const terminator = body[valueIndex + 1];
-    if (terminator !== undefined && terminator.kind !== 'newline' && terminator.value !== ';') {
-      return null;
-    }
-    values.push(value.value);
-    statementStart = false;
+  if (!hasOnlyStaticBenchmarkTopLevelBlocks(lexed)) {
+    return null;
   }
-  return values.length === 1 ? values[0] ?? null : null;
+  const body = lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex);
+  return parseCanonicalLiteralGradleProperty(body, propertyName);
+}
+
+function hasOnlyStaticBenchmarkTopLevelBlocks(lexed: LexedGradleSource): boolean {
+  const blocksByNameIndex = new Map<number, InternalGradleBlock>();
+  for (const block of lexed.blocks) {
+    if (block.depth === 0) {
+      blocksByNameIndex.set(block.nameIndex, block);
+    }
+  }
+
+  let index = 0;
+  while (index < lexed.tokens.length) {
+    const token = lexed.tokens[index]!;
+    if (token.kind === 'newline' || token.value === ';') {
+      index += 1;
+      continue;
+    }
+    const block = blocksByNameIndex.get(index);
+    if (
+      block === undefined ||
+      (block.name !== 'plugins' && block.name !== 'android' && block.name !== 'dependencies')
+    ) {
+      return false;
+    }
+    index = block.closeIndex + 1;
+  }
+  return true;
+}
+
+function parseCanonicalLiteralGradleProperty(
+  tokens: readonly GradleToken[],
+  propertyName: string
+): string | null {
+  let statements: readonly (readonly GradleToken[])[];
+  try {
+    statements = splitStatements(tokens);
+  } catch {
+    return null;
+  }
+  if (statements.length !== 1) {
+    return null;
+  }
+
+  const statement = statements[0]!;
+  if (statement[0]?.kind !== 'identifier' || statement[0].value !== propertyName) {
+    return null;
+  }
+  let valueIndex = 1;
+  if (statement[valueIndex]?.value === '=') {
+    valueIndex += 1;
+  }
+  const value = statement[valueIndex];
+  if (value?.kind !== 'string' || value.interpolated || valueIndex + 1 !== statement.length) {
+    return null;
+  }
+  return value.value;
 }
 
 function inspectExactlyOneDslFile(
@@ -498,6 +521,17 @@ function parseStaticSettings(settings: ParsedGradleFile): SettingsLayout {
     includedModules: freezeArray(parseStaticIncludes(lexed.tokens)),
     projectDirectories: parseStaticProjectDirectories(lexed.tokens)
   };
+}
+
+function requireInspectionPathBudget(includedModuleCount: number): void {
+  const estimatedOperations = BASE_INSPECTION_PATH_OPERATIONS +
+    MAX_PATH_OPERATIONS_PER_INCLUDED_MODULE * includedModuleCount;
+  if (includedModuleCount > MAX_INCLUDED_MODULES || estimatedOperations > MAX_INSPECTION_PATH_OPERATIONS) {
+    throw new PerformanceGradleError(
+      'INSPECTION_LIMIT_EXCEEDED',
+      'Static settings includes exceed the strict inspection path-operation limit.'
+    );
+  }
 }
 
 function resolveRootAgp(

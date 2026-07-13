@@ -426,6 +426,36 @@ describe('read-only performance project inspection', () => {
     expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
   });
 
+  it.each([
+    ['a receiver assignment', 'android.targetProjectPath = ":other"'],
+    ['an indexed property assignment', 'android["targetProjectPath"] = ":other"'],
+    ['a generated setter call', 'android.setTargetProjectPath(":other")'],
+    ['a generated getter call', 'val observed = android.getTargetProjectPath()'],
+    ['a dynamic Groovy member assignment', 'android."target${\'ProjectPath\'}" = ":other"']
+  ])('does not recognize a targetProjectPath with %s outside the canonical android block', (_label, extraReference) => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    write(root, 'performance-benchmark/build.gradle.kts', [
+      '// androidbuildmcp:performance-setup:v1',
+      'plugins {',
+      '  id("com.android.test")',
+      '  id("androidx.baselineprofile")',
+      '}',
+      '',
+      'android {',
+      '  targetProjectPath = ":app"',
+      '}',
+      '',
+      extraReference,
+      '',
+      'dependencies { implementation("androidx.test:runner:1.6.2") }'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
+  });
+
   it('treats a malformed partial benchmark chain as an ownership conflict', () => {
     const root = createKtsFixture();
     write(root, 'settings.gradle.kts', [

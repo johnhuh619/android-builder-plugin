@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const secureTraversalRace = vi.hoisted(() => ({
-  beforeSpawn: undefined as (() => void) | undefined
+  beforeSpawn: undefined as (() => void) | undefined,
+  spawnCount: 0
 }));
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -14,6 +15,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   return {
     ...childProcess,
     spawnSync: (...args: Parameters<typeof childProcess.spawnSync>) => {
+      secureTraversalRace.spawnCount += 1;
       const beforeSpawn = secureTraversalRace.beforeSpawn;
       secureTraversalRace.beforeSpawn = undefined;
       beforeSpawn?.();
@@ -33,6 +35,7 @@ const temporaryDirectories: string[] = [];
 
 afterEach(() => {
   secureTraversalRace.beforeSpawn = undefined;
+  secureTraversalRace.spawnCount = 0;
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -398,6 +401,23 @@ describe('strict performance Gradle project inspection', () => {
     const result = inspectPerformanceGradle({ cwd: root });
 
     expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it('rejects excessive static includes before fanning out module path reads', () => {
+    const root = createKtsFixture();
+    const extraModules = Array.from({ length: 32 }, (_value, index) => `":module-${index}"`);
+    write(root, 'settings.gradle.kts', [
+      'pluginManagement {',
+      '  repositories { google(); mavenCentral(); gradlePluginPortal() }',
+      '}',
+      `include(":app", ${extraModules.join(', ')})`
+    ].join('\n'));
+    const beforeInspection = secureTraversalRace.spawnCount;
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'INSPECTION_LIMIT_EXCEEDED' });
+    expect(secureTraversalRace.spawnCount - beforeInspection).toBeLessThanOrEqual(4);
   });
 
   it('rejects a projectDir mapping with a literal prefix followed by a dynamic expression', () => {
