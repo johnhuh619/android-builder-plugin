@@ -865,17 +865,45 @@ function parseIncludeArguments(
 function parseStaticProjectDirectories(tokens: readonly GradleToken[]): ReadonlyMap<string, string> {
   const mappings = new Map<string, string>();
   let depth = 0;
-  for (let index = 0; index < tokens.length; index += 1) {
+  let index = 0;
+  while (index < tokens.length) {
     const token = tokens[index]!;
     if (token.value === '{') {
       depth += 1;
+      index += 1;
       continue;
     }
     if (token.value === '}') {
       depth -= 1;
+      index += 1;
       continue;
     }
+    if (isProjectInvocation(tokens, index)) {
+      if (depth !== 0 || topLevelStatementStart(tokens, index) !== index) {
+        throw new PerformanceGradleError(
+          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+          'projectDir mappings must be direct top-level literal settings statements.'
+        );
+      }
+      const parsed = parseProjectDirectoryAssignment(tokens, index);
+      if (parsed === null) {
+        throw new PerformanceGradleError(
+          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+          'project(...) settings statements must use one whole literal project-path/projectDir assignment.'
+        );
+      }
+      addProjectDirectoryMapping(mappings, parsed);
+      index = parsed.nextIndex;
+      continue;
+    }
+    if (isDynamicPropertyReference(tokens, index)) {
+      throw new PerformanceGradleError(
+        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+        'Dynamic settings property references are unsupported by the strict static scanner.'
+      );
+    }
     if (!isProjectDirReference(tokens, index)) {
+      index += 1;
       continue;
     }
     if (depth !== 0) {
@@ -891,13 +919,22 @@ function parseStaticProjectDirectories(tokens: readonly GradleToken[]): Readonly
         'projectDir mappings must use one whole literal project(":module").projectDir = file("literal/path") statement.'
       );
     }
-    const module = parseModulePath(parsed.module);
-    if (mappings.has(module)) {
-      throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', `Duplicate projectDir mapping: ${module}`);
-    }
-    mappings.set(module, parsed.path);
+    addProjectDirectoryMapping(mappings, parsed);
+    index += 1;
   }
   return mappings;
+}
+
+function isProjectInvocation(tokens: readonly GradleToken[], index: number): boolean {
+  return tokens[index]?.kind === 'identifier' && tokens[index]?.value === 'project' && tokens[index + 1]?.value === '(';
+}
+
+function isDynamicPropertyReference(tokens: readonly GradleToken[], index: number): boolean {
+  return (
+    tokens[index]?.kind === 'string' &&
+    tokens[index]?.interpolated &&
+    (tokens[index - 1]?.value === '.' || tokens[index - 1]?.value === '[')
+  );
 }
 
 function isProjectDirReference(tokens: readonly GradleToken[], index: number): boolean {
@@ -918,10 +955,21 @@ function topLevelStatementStart(tokens: readonly GradleToken[], index: number): 
   return 0;
 }
 
+function addProjectDirectoryMapping(
+  mappings: Map<string, string>,
+  parsed: { readonly module: string; readonly path: string }
+): void {
+  const module = parseModulePath(parsed.module);
+  if (mappings.has(module)) {
+    throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', `Duplicate projectDir mapping: ${module}`);
+  }
+  mappings.set(module, parsed.path);
+}
+
 function parseProjectDirectoryAssignment(
   tokens: readonly GradleToken[],
   index: number
-): { readonly module: string; readonly path: string; readonly propertyIndex: number } | null {
+): { readonly module: string; readonly path: string; readonly propertyIndex: number; readonly nextIndex: number } | null {
   if (tokens[index + 1]?.value !== '(' || tokens[index + 2]?.kind !== 'string' || tokens[index + 2]?.interpolated || tokens[index + 3]?.value !== ')') {
     return null;
   }
@@ -955,7 +1003,8 @@ function parseProjectDirectoryAssignment(
   return {
     module: tokens[index + 2]!.value,
     path: tokens[cursor + 2]!.value,
-    propertyIndex
+    propertyIndex,
+    nextIndex: cursor + 4
   };
 }
 

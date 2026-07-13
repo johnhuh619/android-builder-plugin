@@ -336,6 +336,77 @@ describe('strict performance Gradle project inspection', () => {
     });
   });
 
+  it('rejects a dynamic Groovy projectDir member rather than defaulting the target directory', () => {
+    const root = createGroovyFixture();
+    write(root, 'settings.gradle', [
+      'pluginManagement {',
+      '  repositories {',
+      '    google()',
+      '    mavenCentral()',
+      '    gradlePluginPortal()',
+      '  }',
+      '}',
+      "include ':app'",
+      "project(':app').\"project${'Dir'}\" = file('alternate')"
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+  });
+
+  it('rejects a dynamic top-level settings property instead of ignoring it', () => {
+    const root = createGroovyFixture();
+    write(root, 'settings.gradle', [
+      'pluginManagement {',
+      '  repositories {',
+      '    google()',
+      '    mavenCentral()',
+      '    gradlePluginPortal()',
+      '  }',
+      '}',
+      "include ':app'",
+      "rootProject.\"project${'Dir'}\" = file('alternate')"
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+  });
+
+  it('accepts a direct literal Groovy projectDir mapping', () => {
+    const root = createGroovyFixture();
+    write(root, 'settings.gradle', [
+      'pluginManagement {',
+      '  repositories {',
+      '    google()',
+      '    mavenCentral()',
+      '    gradlePluginPortal()',
+      '  }',
+      '}',
+      "include ':app'",
+      "project(':app').projectDir = file('alternate')"
+    ].join('\n'));
+    write(root, 'alternate/build.gradle', [
+      'plugins {',
+      "  id 'com.android.application'",
+      '}',
+      '',
+      "android { namespace 'com.example.alternate' }",
+      '',
+      'dependencies {',
+      "  implementation 'androidx.core:core-ktx:1.16.0'",
+      '}'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({
+      state: 'accepted',
+      target: { directory: { path: join(root, 'alternate') } }
+    });
+  });
+
   it.each([
     ['settings files', (root: string) => write(root, 'settings.gradle', "include ':app'\n")],
     ['root build files', (root: string) => write(root, 'build.gradle', "plugins { id 'com.android.application' version '9.0.1' apply false }\n")],
