@@ -17,6 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { inspectPerformanceGradle } from '../src/project/performanceGradle.js';
 import { scaffoldComposeApp, type ScaffoldCommandRunner } from '../src/project/scaffold.js';
 import { scaffoldFileSystem } from '../src/project/scaffoldFs.js';
 
@@ -1058,5 +1059,26 @@ describe('scaffoldComposeApp', () => {
     expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
     expect(readFileSync(resolve(input.destination, 'external.txt'), 'utf8')).toBe('external');
     expect(stagingEntries(tempDir, input.destination)).toEqual([]);
+  });
+
+  it('emits the exact Gradle/AGP/JDK fixture tuple accepted by performance setup', async () => {
+    const tempDir = createTempDir();
+    const input = fixtureInput(tempDir);
+
+    const result = await scaffoldComposeApp(input, successfulWrapperRunner());
+
+    expect(result.ok).toBe(true);
+    expect(inspectPerformanceGradle({ cwd: input.destination })).toMatchObject({
+      state: 'accepted',
+      compatibility: {
+        state: 'supported_layout',
+        gradleVersion: '9.1.0',
+        agpVersion: '9.0.1',
+        requiredJdk: 17,
+        macrobenchmarkVersion: '1.5.0-alpha07',
+        baselineProfilePluginVersion: '1.5.0-alpha07',
+        profileInstallerVersion: '1.4.1'
+      }
+    });
   });
 });
