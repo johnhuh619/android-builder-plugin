@@ -456,6 +456,35 @@ describe('read-only performance project inspection', () => {
     expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
   });
 
+  it('fails closed on a Groovy nested block-comment opener that would expose a dynamic target override', () => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    rmSync(join(root, 'performance-benchmark', 'build.gradle.kts'));
+    write(root, 'performance-benchmark/build.gradle', [
+      '// androidbuildmcp:performance-setup:v1',
+      'plugins {',
+      "  id 'com.android.test'",
+      "  id 'androidx.baselineprofile'",
+      '}',
+      '',
+      'android {',
+      "  targetProjectPath = ':app'",
+      '}',
+      '',
+      'dependencies {',
+      "  implementation 'androidx.test:runner:1.6.2'",
+      '}',
+      '',
+      '/* outer /* inner */',
+      'android."target${"ProjectPath"}" = \':other\' // */'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.status).toBe('unsupported');
+    expect(result.nextActions.join(' ')).toMatch(/manual/i);
+  });
+
   it('treats a malformed partial benchmark chain as an ownership conflict', () => {
     const root = createKtsFixture();
     write(root, 'settings.gradle.kts', [

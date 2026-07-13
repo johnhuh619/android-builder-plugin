@@ -356,7 +356,7 @@ function literalGradleProperty(
   blockName: string,
   propertyName: string
 ): string | null {
-  const lexed = lexGradle(file.source);
+  const lexed = lexGradle(file.source, file.dsl);
   const matching = lexed.blocks.filter((block) => block.name === blockName && block.depth === 0);
   if (matching.length !== 1) {
     return null;
@@ -476,7 +476,8 @@ function inspectGradleFile(root: string, path: string): ParsedGradleFile {
   if (snapshot.kind !== 'file') {
     throw new PerformanceGradleError('UNSAFE_PATH_KIND', `Expected a regular Gradle source file: ${path}`);
   }
-  const lexed = lexGradle(read.text);
+  const dsl: GradleDsl = path.endsWith('.kts') ? 'kts' : 'groovy';
+  const lexed = lexGradle(read.text, dsl);
   if (hasLegacyApplyPlugin(lexed.tokens)) {
     throw new PerformanceGradleError('LEGACY_APPLY_PLUGIN', `Legacy apply-plugin syntax is unsupported: ${path}`);
   }
@@ -493,7 +494,7 @@ function inspectGradleFile(root: string, path: string): ParsedGradleFile {
     : [];
   return freezeGradleFile({
     snapshot,
-    dsl: path.endsWith('.kts') ? 'kts' : 'groovy',
+    dsl,
     source: read.text,
     blocks: freezeArray(lexed.blocks.map(publicBlock)),
     plugins: freezeArray(plugins),
@@ -502,7 +503,7 @@ function inspectGradleFile(root: string, path: string): ParsedGradleFile {
 }
 
 function parseStaticSettings(settings: ParsedGradleFile): SettingsLayout {
-  const lexed = lexGradle(settings.source);
+  const lexed = lexGradle(settings.source, settings.dsl);
   const pluginManagement = lexed.blocks.filter((block) => block.name === 'pluginManagement' && block.depth === 0);
   if (pluginManagement.length !== 1) {
     throw new PerformanceGradleError('PLUGIN_MANAGEMENT_UNSUPPORTED', 'Expected one static pluginManagement block.');
@@ -1001,14 +1002,14 @@ function hasStaticGoogleRepository(tokens: readonly GradleToken[], block: Intern
 }
 
 function requireExactlyOneNamedBlock(file: ParsedGradleFile, name: string, label: string): void {
-  const count = file.blocks.filter((block) => block.name === name && isTopLevelBlock(file.source, block)).length;
+  const count = file.blocks.filter((block) => block.name === name && isTopLevelBlock(file.source, file.dsl, block)).length;
   if (count !== 1) {
     throw new PerformanceGradleError('AMBIGUOUS_STATIC_BLOCK', `Expected exactly one static ${label} block.`);
   }
 }
 
-function isTopLevelBlock(source: string, block: StaticGradleBlock): boolean {
-  const lexed = lexGradle(source);
+function isTopLevelBlock(source: string, dsl: GradleDsl, block: StaticGradleBlock): boolean {
+  const lexed = lexGradle(source, dsl);
   return lexed.blocks.some((candidate) => candidate.start === block.start && candidate.depth === 0);
 }
 
@@ -1264,7 +1265,7 @@ function splitStatements(tokens: readonly GradleToken[]): readonly (readonly Gra
   return statements;
 }
 
-function lexGradle(source: string): LexedGradleSource {
+function lexGradle(source: string, dsl: GradleDsl = 'kts'): LexedGradleSource {
   const tokens: GradleToken[] = [];
   let index = 0;
   while (index < source.length) {
@@ -1291,6 +1292,12 @@ function lexGradle(source: string): LexedGradleSource {
       let commentDepth = 1;
       while (index < source.length && commentDepth > 0) {
         if (source[index] === '/' && source[index + 1] === '*') {
+          if (dsl === 'groovy') {
+            throw new PerformanceGradleError(
+              'GROOVY_NESTED_BLOCK_COMMENT',
+              'Nested Groovy block-comment delimiters are unsupported by the strict static scanner.'
+            );
+          }
           commentDepth += 1;
           index += 2;
           continue;
