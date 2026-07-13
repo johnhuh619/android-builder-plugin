@@ -149,6 +149,7 @@ interface GradleToken {
   readonly start: number;
   readonly end: number;
   readonly interpolated: boolean;
+  readonly quote?: '"' | "'";
 }
 
 interface InternalGradleBlock extends StaticGradleBlock {
@@ -503,25 +504,7 @@ function inspectGradleFile(root: string, path: string): ParsedGradleFile {
 }
 
 function parseStaticSettings(settings: ParsedGradleFile): SettingsLayout {
-  const lexed = lexGradle(settings.source, settings.dsl);
-  const pluginManagement = lexed.blocks.filter((block) => block.name === 'pluginManagement' && block.depth === 0);
-  if (pluginManagement.length !== 1) {
-    throw new PerformanceGradleError('PLUGIN_MANAGEMENT_UNSUPPORTED', 'Expected one static pluginManagement block.');
-  }
-  const repositories = lexed.blocks.filter(
-    (block) =>
-      block.name === 'repositories' &&
-      block.depth === pluginManagement[0]!.depth + 1 &&
-      block.start > pluginManagement[0]!.bodyStart &&
-      block.end < pluginManagement[0]!.end
-  );
-  if (repositories.length !== 1 || !hasStaticGoogleRepository(lexed.tokens, repositories[0])) {
-    throw new PerformanceGradleError('PLUGIN_REPOSITORY_UNSUPPORTED', 'pluginManagement must contain one static repositories block with google().');
-  }
-  return {
-    includedModules: freezeArray(parseStaticIncludes(lexed.tokens)),
-    projectDirectories: parseStaticProjectDirectories(lexed.tokens)
-  };
+  return parseClosedStaticSettings(lexGradle(settings.source, settings.dsl), settings.dsl);
 }
 
 function requireInspectionPathBudget(includedModuleCount: number): void {
@@ -779,233 +762,436 @@ function stripTomlComment(line: string): string {
   return line;
 }
 
-function parseStaticIncludes(tokens: readonly GradleToken[]): string[] {
+function parseClosedStaticSettings(lexed: LexedGradleSource, dsl: GradleDsl): SettingsLayout {
   const includes = new Set<string>();
-  let index = 0;
-  let depth = 0;
+  const projectDirectories = new Map<string, string>();
+  const { tokens } = lexed;
+  let stage = 0;
+  let index = skipStaticSettingsSeparators(tokens, 0);
+
   while (index < tokens.length) {
-    const token = tokens[index]!;
-    if (token.value === '{') {
-      depth += 1;
-      index += 1;
-      continue;
-    }
-    if (token.value === '}') {
-      depth -= 1;
-      index += 1;
-      continue;
-    }
-    if (token.kind !== 'identifier' || token.value !== 'include') {
-      index += 1;
-      continue;
-    }
-    if (depth !== 0 || topLevelStatementStart(tokens, index) !== index) {
-      throw new PerformanceGradleError(
-        'SETTINGS_INCLUDE_UNSUPPORTED',
-        'Included modules must use direct top-level literal include statements.'
-      );
-    }
-    const parsed = parseIncludeArguments(tokens, index + 1);
-    const terminator = parsed === null ? undefined : tokens[parsed.nextIndex];
-    if (
-      parsed === null ||
-      (terminator !== undefined && terminator.kind !== 'newline' && terminator.value !== ';')
-    ) {
-      throw new PerformanceGradleError('SETTINGS_INCLUDE_UNSUPPORTED', 'All included modules must use literal static include declarations.');
-    }
-    for (const module of parsed.modules) {
-      const normalized = parseModulePath(module);
-      if (includes.has(normalized)) {
-        throw new PerformanceGradleError('SETTINGS_INCLUDE_UNSUPPORTED', `Duplicate static settings inclusion: ${normalized}`);
+    const block = topLevelSettingsBlockAt(lexed, index);
+    if (block !== undefined) {
+      if (block.name === 'pluginManagement' && stage === 0) {
+        parseStaticPluginManagementBlock(lexed, block);
+        const nextIndex = nextStaticSettingsItem(tokens, block.closeIndex + 1);
+        if (nextIndex === null) {
+          unsupportedSettingsGrammar();
+        }
+        stage = 1;
+        index = nextIndex;
+        continue;
       }
-      includes.add(normalized);
+      if (block.name === 'dependencyResolutionManagement' && stage === 1) {
+        parseStaticDependencyResolutionManagementBlock(lexed, block);
+        const nextIndex = nextStaticSettingsItem(tokens, block.closeIndex + 1);
+        if (nextIndex === null) {
+          unsupportedSettingsGrammar();
+        }
+        stage = 2;
+        index = nextIndex;
+        continue;
+      }
+      unsupportedSettingsGrammar();
     }
-    index = parsed.nextIndex;
+
+    const token = tokens[index]!;
+    if (
+      token.kind === 'identifier' &&
+      token.value === 'rootProject' &&
+      (stage === 1 || stage === 2)
+    ) {
+      const nextIndex = parseStaticRootProjectName(tokens, index, dsl);
+      if (nextIndex === null) {
+        unsupportedSettingsGrammar();
+      }
+      stage = 3;
+      index = nextIndex;
+      continue;
+    }
+    if (
+      token.kind === 'identifier' &&
+      token.value === 'include' &&
+      stage >= 1 &&
+      stage <= 4
+    ) {
+      const parsed = parseClosedStaticInclude(tokens, index, dsl);
+      if (parsed === null) {
+        throw new PerformanceGradleError(
+          'SETTINGS_INCLUDE_UNSUPPORTED',
+          'All included modules must use direct top-level literal include declarations.'
+        );
+      }
+      for (const module of parsed.modules) {
+        const normalized = parseSingleSegmentStaticSettingsModule(module, 'SETTINGS_INCLUDE_UNSUPPORTED');
+        if (includes.has(normalized)) {
+          throw new PerformanceGradleError('SETTINGS_INCLUDE_UNSUPPORTED', 'Duplicate static settings inclusion.');
+        }
+        includes.add(normalized);
+      }
+      stage = 4;
+      index = parsed.nextIndex;
+      continue;
+    }
+    if (
+      token.kind === 'identifier' &&
+      token.value === 'project' &&
+      (stage === 4 || stage === 5)
+    ) {
+      const parsed = parseClosedProjectDirectoryAssignment(tokens, index, dsl);
+      if (parsed === null) {
+        throw new PerformanceGradleError(
+          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+          'project(...) settings statements must use one direct literal projectDir assignment.'
+        );
+      }
+      addClosedProjectDirectoryMapping(projectDirectories, includes, parsed);
+      stage = 5;
+      index = parsed.nextIndex;
+      continue;
+    }
+    unsupportedSettingsGrammar();
   }
-  return [...includes].sort(compareStrings);
+
+  if (stage === 0) {
+    throw new PerformanceGradleError('PLUGIN_MANAGEMENT_UNSUPPORTED', 'Expected one static pluginManagement block.');
+  }
+  if (stage < 4) {
+    unsupportedSettingsGrammar();
+  }
+  return {
+    includedModules: freezeArray([...includes].sort(compareStrings)),
+    projectDirectories
+  };
 }
 
-function parseIncludeArguments(
+function skipStaticSettingsSeparators(tokens: readonly GradleToken[], index: number): number {
+  let cursor = index;
+  while (isStaticSettingsSeparator(tokens[cursor])) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function nextStaticSettingsItem(tokens: readonly GradleToken[], index: number): number | null {
+  const token = tokens[index];
+  if (token === undefined) {
+    return index;
+  }
+  if (!isStaticSettingsSeparator(token)) {
+    return null;
+  }
+  return skipStaticSettingsSeparators(tokens, index);
+}
+
+function isStaticSettingsSeparator(token: GradleToken | undefined): boolean {
+  return token?.kind === 'newline' || (token?.kind === 'symbol' && token.value === ';');
+}
+
+function topLevelSettingsBlockAt(lexed: LexedGradleSource, index: number): InternalGradleBlock | undefined {
+  return lexed.blocks.find((block) => block.depth === 0 && block.nameIndex === index);
+}
+
+function directSettingsBlockAt(
+  lexed: LexedGradleSource,
+  parent: InternalGradleBlock,
+  index: number
+): InternalGradleBlock | undefined {
+  return lexed.blocks.find(
+    (block) =>
+      block.depth === parent.depth + 1 &&
+      block.nameIndex === index &&
+      block.openIndex > parent.openIndex &&
+      block.closeIndex < parent.closeIndex
+  );
+}
+
+function parseStaticPluginManagementBlock(lexed: LexedGradleSource, block: InternalGradleBlock): void {
+  const { tokens } = lexed;
+  let index = skipStaticSettingsSeparators(tokens, block.openIndex + 1);
+  const repositories = directSettingsBlockAt(lexed, block, index);
+  if (
+    repositories === undefined ||
+    repositories.name !== 'repositories' ||
+    !hasStaticRepositoryCalls(tokens, repositories, ['google', 'mavenCentral', 'gradlePluginPortal'])
+  ) {
+    throw new PerformanceGradleError(
+      'PLUGIN_REPOSITORY_UNSUPPORTED',
+      'pluginManagement must contain one static repositories block with google().'
+    );
+  }
+  index = skipStaticSettingsSeparators(tokens, repositories.closeIndex + 1);
+  if (index !== block.closeIndex) {
+    throw new PerformanceGradleError(
+      'PLUGIN_MANAGEMENT_UNSUPPORTED',
+      'pluginManagement may contain only its static repositories block.'
+    );
+  }
+}
+
+function parseStaticDependencyResolutionManagementBlock(lexed: LexedGradleSource, block: InternalGradleBlock): void {
+  const { tokens } = lexed;
+  let index = skipStaticSettingsSeparators(tokens, block.openIndex + 1);
+  const repositoriesModeEnd = parseStaticRepositoriesMode(tokens, index);
+  if (repositoriesModeEnd === null) {
+    unsupportedSettingsGrammar();
+  }
+  index = repositoriesModeEnd;
+  const repositories = directSettingsBlockAt(lexed, block, index);
+  if (
+    repositories === undefined ||
+    repositories.name !== 'repositories' ||
+    !hasStaticRepositoryCalls(tokens, repositories, ['google', 'mavenCentral'])
+  ) {
+    unsupportedSettingsGrammar();
+  }
+  index = skipStaticSettingsSeparators(tokens, repositories.closeIndex + 1);
+  if (index !== block.closeIndex) {
+    unsupportedSettingsGrammar();
+  }
+}
+
+function hasStaticRepositoryCalls(
   tokens: readonly GradleToken[],
-  start: number
+  block: InternalGradleBlock,
+  allowed: readonly string[]
+): boolean {
+  let statements: readonly (readonly GradleToken[])[];
+  try {
+    statements = splitStatements(tokens.slice(block.openIndex + 1, block.closeIndex));
+  } catch (error: unknown) {
+    if (error instanceof PerformanceGradleError) {
+      return false;
+    }
+    throw error;
+  }
+  if (statements.length === 0) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const statement of statements) {
+    if (
+      statement.length !== 3 ||
+      statement[0]?.kind !== 'identifier' ||
+      statement[1]?.kind !== 'symbol' ||
+      statement[1]?.value !== '(' ||
+      statement[2]?.kind !== 'symbol' ||
+      statement[2]?.value !== ')' ||
+      !allowed.includes(statement[0]!.value) ||
+      seen.has(statement[0]!.value)
+    ) {
+      return false;
+    }
+    seen.add(statement[0]!.value);
+  }
+  return seen.has('google');
+}
+
+function parseStaticRepositoriesMode(tokens: readonly GradleToken[], index: number): number | null {
+  if (
+    tokens[index]?.kind !== 'identifier' ||
+    tokens[index]?.value !== 'repositoriesMode' ||
+    tokens[index + 1]?.kind !== 'symbol' ||
+    tokens[index + 1]?.value !== '.' ||
+    tokens[index + 2]?.kind !== 'identifier' ||
+    tokens[index + 2]?.value !== 'set' ||
+    tokens[index + 3]?.kind !== 'symbol' ||
+    tokens[index + 3]?.value !== '(' ||
+    tokens[index + 4]?.kind !== 'identifier' ||
+    tokens[index + 4]?.value !== 'RepositoriesMode' ||
+    tokens[index + 5]?.kind !== 'symbol' ||
+    tokens[index + 5]?.value !== '.' ||
+    tokens[index + 6]?.kind !== 'identifier' ||
+    tokens[index + 6]?.value !== 'FAIL_ON_PROJECT_REPOS' ||
+    tokens[index + 7]?.kind !== 'symbol' ||
+    tokens[index + 7]?.value !== ')'
+  ) {
+    return null;
+  }
+  return nextStaticSettingsItem(tokens, index + 8);
+}
+
+function parseStaticRootProjectName(tokens: readonly GradleToken[], index: number, dsl: GradleDsl): number | null {
+  if (
+    tokens[index]?.kind !== 'identifier' ||
+    tokens[index]?.value !== 'rootProject' ||
+    tokens[index + 1]?.kind !== 'symbol' ||
+    tokens[index + 1]?.value !== '.' ||
+    tokens[index + 2]?.kind !== 'identifier' ||
+    tokens[index + 2]?.value !== 'name' ||
+    tokens[index + 3]?.kind !== 'symbol' ||
+    tokens[index + 3]?.value !== '=' ||
+    !isStaticSettingsString(tokens[index + 4], dsl)
+  ) {
+    return null;
+  }
+  return nextStaticSettingsItem(tokens, index + 5);
+}
+
+function parseClosedStaticInclude(
+  tokens: readonly GradleToken[],
+  index: number,
+  dsl: GradleDsl
 ): { readonly modules: readonly string[]; readonly nextIndex: number } | null {
-  const first = tokens[start];
-  if (first?.value === '(') {
+  const parsed = parseClosedIncludeArguments(tokens, index + 1, dsl);
+  if (parsed === null) {
+    return null;
+  }
+  const nextIndex = nextStaticSettingsItem(tokens, parsed.nextIndex);
+  return nextIndex === null ? null : { modules: parsed.modules, nextIndex };
+}
+
+function parseClosedIncludeArguments(
+  tokens: readonly GradleToken[],
+  start: number,
+  dsl: GradleDsl
+): { readonly modules: readonly string[]; readonly nextIndex: number } | null {
+  if (tokens[start]?.kind === 'symbol' && tokens[start]?.value === '(') {
     const close = matchingParen(tokens, start);
     if (close === null) {
       return null;
     }
-    const values = parseCommaSeparatedStringTokens(tokens.slice(start + 1, close));
-    return values === null ? null : { modules: values, nextIndex: close + 1 };
+    const modules = parseStaticSettingsStringList(tokens.slice(start + 1, close), dsl);
+    return modules === null ? null : { modules, nextIndex: close + 1 };
   }
-  const values: string[] = [];
+  if (dsl === 'kts') {
+    return null;
+  }
+  const modules: string[] = [];
   let index = start;
   let expectValue = true;
   while (index < tokens.length) {
     const token = tokens[index]!;
-    if (token.kind === 'newline' || token.value === ';') {
+    if (isStaticSettingsSeparator(token)) {
       break;
     }
     if (expectValue) {
-      if (token.kind !== 'string' || token.interpolated) {
+      if (!isStaticSettingsString(token, dsl)) {
         return null;
       }
-      values.push(token.value);
+      modules.push(token.value);
       expectValue = false;
-    } else if (token.value === ',') {
+    } else if (token.kind === 'symbol' && token.value === ',') {
       expectValue = true;
     } else {
       return null;
     }
     index += 1;
   }
-  return values.length > 0 && !expectValue ? { modules: values, nextIndex: index } : null;
+  return modules.length > 0 && !expectValue ? { modules, nextIndex: index } : null;
 }
 
-function parseStaticProjectDirectories(tokens: readonly GradleToken[]): ReadonlyMap<string, string> {
-  const mappings = new Map<string, string>();
-  let depth = 0;
-  let index = 0;
-  while (index < tokens.length) {
-    const token = tokens[index]!;
-    if (token.value === '{') {
-      depth += 1;
-      index += 1;
-      continue;
-    }
-    if (token.value === '}') {
-      depth -= 1;
-      index += 1;
-      continue;
-    }
-    if (isProjectInvocation(tokens, index)) {
-      if (depth !== 0 || topLevelStatementStart(tokens, index) !== index) {
-        throw new PerformanceGradleError(
-          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-          'projectDir mappings must be direct top-level literal settings statements.'
-        );
+function parseStaticSettingsStringList(tokens: readonly GradleToken[], dsl: GradleDsl): readonly string[] | null {
+  const values: string[] = [];
+  let expectValue = true;
+  for (const token of tokens) {
+    if (expectValue) {
+      if (!isStaticSettingsString(token, dsl)) {
+        return null;
       }
-      const parsed = parseProjectDirectoryAssignment(tokens, index);
-      if (parsed === null) {
-        throw new PerformanceGradleError(
-          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-          'project(...) settings statements must use one whole literal project-path/projectDir assignment.'
-        );
-      }
-      addProjectDirectoryMapping(mappings, parsed);
-      index = parsed.nextIndex;
-      continue;
+      values.push(token.value);
+      expectValue = false;
+    } else if (token.kind === 'symbol' && token.value === ',') {
+      expectValue = true;
+    } else {
+      return null;
     }
-    if (isDynamicPropertyReference(tokens, index)) {
-      throw new PerformanceGradleError(
-        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-        'Dynamic settings property references are unsupported by the strict static scanner.'
-      );
-    }
-    if (!isProjectDirReference(tokens, index)) {
-      index += 1;
-      continue;
-    }
-    if (depth !== 0) {
-      throw new PerformanceGradleError(
-        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-        'projectDir mappings must be direct top-level literal settings statements.'
-      );
-    }
-    const parsed = parseProjectDirectoryAssignment(tokens, topLevelStatementStart(tokens, index));
-    if (parsed === null || parsed.propertyIndex !== index) {
-      throw new PerformanceGradleError(
-        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-        'projectDir mappings must use one whole literal project(":module").projectDir = file("literal/path") statement.'
-      );
-    }
-    addProjectDirectoryMapping(mappings, parsed);
-    index += 1;
   }
-  return mappings;
+  return values.length > 0 && !expectValue ? values : null;
 }
 
-function isProjectInvocation(tokens: readonly GradleToken[], index: number): boolean {
-  return tokens[index]?.kind === 'identifier' && tokens[index]?.value === 'project' && tokens[index + 1]?.value === '(';
-}
-
-function isDynamicPropertyReference(tokens: readonly GradleToken[], index: number): boolean {
+function isStaticSettingsString(token: GradleToken | undefined, dsl: GradleDsl): token is GradleToken {
   return (
-    tokens[index]?.kind === 'string' &&
-    tokens[index]?.interpolated &&
-    (tokens[index - 1]?.value === '.' || tokens[index - 1]?.value === '[')
+    token?.kind === 'string' &&
+    !token.interpolated &&
+    !token.value.includes('\\') &&
+    !token.value.includes('\r') &&
+    !token.value.includes('\n') &&
+    (dsl === 'groovy' || token.quote === '"')
   );
 }
 
-function isProjectDirReference(tokens: readonly GradleToken[], index: number): boolean {
-  const token = tokens[index];
-  if (token?.kind === 'identifier') {
-    return token.value === 'projectDir' || token.value === 'setProjectDir';
-  }
-  return token?.kind === 'string' && token.value === 'projectDir' && (tokens[index - 1]?.value === '.' || tokens[index - 1]?.value === '[');
-}
-
-function topLevelStatementStart(tokens: readonly GradleToken[], index: number): number {
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    const token = tokens[cursor];
-    if (token?.kind === 'newline' || token?.value === ';') {
-      return cursor + 1;
-    }
-  }
-  return 0;
-}
-
-function addProjectDirectoryMapping(
-  mappings: Map<string, string>,
-  parsed: { readonly module: string; readonly path: string }
-): void {
-  const module = parseModulePath(parsed.module);
-  if (mappings.has(module)) {
-    throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', `Duplicate projectDir mapping: ${module}`);
-  }
-  mappings.set(module, parsed.path);
-}
-
-function parseProjectDirectoryAssignment(
+function parseClosedProjectDirectoryAssignment(
   tokens: readonly GradleToken[],
-  index: number
-): { readonly module: string; readonly path: string; readonly propertyIndex: number; readonly nextIndex: number } | null {
-  if (tokens[index + 1]?.value !== '(' || tokens[index + 2]?.kind !== 'string' || tokens[index + 2]?.interpolated || tokens[index + 3]?.value !== ')') {
+  index: number,
+  dsl: GradleDsl
+): { readonly module: string; readonly path: string; readonly nextIndex: number } | null {
+  if (
+    tokens[index]?.kind !== 'identifier' ||
+    tokens[index]?.value !== 'project' ||
+    tokens[index + 1]?.kind !== 'symbol' ||
+    tokens[index + 1]?.value !== '(' ||
+    !isStaticSettingsString(tokens[index + 2], dsl) ||
+    tokens[index + 3]?.kind !== 'symbol' ||
+    tokens[index + 3]?.value !== ')'
+  ) {
     return null;
   }
   let cursor = index + 4;
-  if (tokens[cursor]?.value !== '.' || tokens[cursor + 1]?.kind !== 'identifier' || tokens[cursor + 1]?.value !== 'projectDir') {
+  if (
+    tokens[cursor]?.kind !== 'symbol' ||
+    tokens[cursor]?.value !== '.' ||
+    tokens[cursor + 1]?.kind !== 'identifier' ||
+    tokens[cursor + 1]?.value !== 'projectDir' ||
+    tokens[cursor + 2]?.kind !== 'symbol' ||
+    tokens[cursor + 2]?.value !== '='
+  ) {
     return null;
   }
-  const propertyIndex = cursor + 1;
-  cursor += 2;
-  if (tokens[cursor]?.value !== '=') {
-    return null;
-  }
-  cursor += 1;
+  cursor += 3;
   if (
     tokens[cursor]?.kind !== 'identifier' ||
     tokens[cursor]?.value !== 'file' ||
+    tokens[cursor + 1]?.kind !== 'symbol' ||
     tokens[cursor + 1]?.value !== '(' ||
-    tokens[cursor + 2]?.kind !== 'string' ||
-    tokens[cursor + 2]?.interpolated ||
+    !isStaticSettingsString(tokens[cursor + 2], dsl) ||
+    tokens[cursor + 3]?.kind !== 'symbol' ||
     tokens[cursor + 3]?.value !== ')'
   ) {
-    throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', 'projectDir must use file("literal/path").');
+    return null;
   }
-  const terminator = tokens[cursor + 4];
-  if (terminator !== undefined && terminator.kind !== 'newline' && terminator.value !== ';') {
-    throw new PerformanceGradleError(
-      'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-      'projectDir mappings must end after one literal file("path") expression.'
-    );
+  const nextIndex = nextStaticSettingsItem(tokens, cursor + 4);
+  if (nextIndex === null) {
+    return null;
   }
   return {
     module: tokens[index + 2]!.value,
     path: tokens[cursor + 2]!.value,
-    propertyIndex,
-    nextIndex: cursor + 4
+    nextIndex
   };
+}
+
+function addClosedProjectDirectoryMapping(
+  mappings: Map<string, string>,
+  includes: ReadonlySet<string>,
+  parsed: { readonly module: string; readonly path: string }
+): void {
+  const module = parseSingleSegmentStaticSettingsModule(parsed.module, 'SETTINGS_PROJECT_DIR_UNSUPPORTED');
+  if (!includes.has(module)) {
+    throw new PerformanceGradleError(
+      'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+      'projectDir mappings may target only direct static includes.'
+    );
+  }
+  if (mappings.has(module)) {
+    throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', 'Duplicate projectDir mapping.');
+  }
+  mappings.set(module, parsed.path);
+}
+
+function parseSingleSegmentStaticSettingsModule(value: string, code: string): string {
+  const module = parseModulePath(value);
+  if (module.indexOf(':', 1) !== -1) {
+    throw new PerformanceGradleError(code, 'Nested static settings module paths are unsupported.');
+  }
+  return module;
+}
+
+function unsupportedSettingsGrammar(): never {
+  throw new PerformanceGradleError(
+    'SETTINGS_GRAMMAR_UNSUPPORTED',
+    'Settings must use only the supported static pluginManagement, include, and projectDir grammar.'
+  );
 }
 
 function resolveModuleDirectory(root: string, projectPath: string, mappings: ReadonlyMap<string, string>): string {
@@ -1033,23 +1219,6 @@ function parseModulePath(value: string): string {
   return `:${segments.join(':')}`;
 }
 
-function hasStaticGoogleRepository(tokens: readonly GradleToken[], block: InternalGradleBlock | undefined): boolean {
-  if (block === undefined) {
-    return false;
-  }
-  const statements = splitStatements(tokens.slice(block.openIndex + 1, block.closeIndex));
-  let hasGoogle = false;
-  for (const statement of statements) {
-    if (statement.length !== 3 || statement[0]?.kind !== 'identifier' || statement[1]?.value !== '(' || statement[2]?.value !== ')') {
-      return false;
-    }
-    if (statement[0]!.value === 'google') {
-      hasGoogle = true;
-    }
-  }
-  return hasGoogle;
-}
-
 function requireExactlyOneNamedBlock(file: ParsedGradleFile, name: string, label: string): void {
   const count = file.blocks.filter((block) => block.name === name && isTopLevelBlock(file.source, file.dsl, block)).length;
   if (count !== 1) {
@@ -1064,7 +1233,9 @@ function isTopLevelBlock(source: string, dsl: GradleDsl, block: StaticGradleBloc
 
 function hasAndroidApplicationPlugin(plugins: readonly GradlePluginDeclaration[]): boolean {
   return plugins.some(
-    (plugin) => plugin.id === 'com.android.application' || plugin.alias === 'libs.plugins.android.application'
+    (plugin) =>
+      !plugin.applyFalse &&
+      (plugin.id === 'com.android.application' || plugin.alias === 'libs.plugins.android.application')
   );
 }
 
@@ -1285,22 +1456,22 @@ function splitStatements(tokens: readonly GradleToken[]): readonly (readonly Gra
   let current: GradleToken[] = [];
   let parens = 0;
   for (const token of tokens) {
-    if ((token.kind === 'newline' || token.value === ';') && parens === 0) {
+    if ((token.kind === 'newline' || (token.kind === 'symbol' && token.value === ';')) && parens === 0) {
       if (current.length > 0) {
         statements.push(current);
         current = [];
       }
       continue;
     }
-    if (token.value === '(') {
+    if (token.kind === 'symbol' && token.value === '(') {
       parens += 1;
-    } else if (token.value === ')') {
+    } else if (token.kind === 'symbol' && token.value === ')') {
       parens -= 1;
       if (parens < 0) {
         throw new PerformanceGradleError('COMPUTED_STATIC_BLOCK', 'Unexpected closing parenthesis in static Gradle block.');
       }
     }
-    if (token.value === '{' || token.value === '}') {
+    if (token.kind === 'symbol' && (token.value === '{' || token.value === '}')) {
       throw new PerformanceGradleError('COMPUTED_STATIC_BLOCK', 'Nested closures are not static Gradle block declarations.');
     }
     current.push(token);
@@ -1416,7 +1587,8 @@ function lexString(source: string, start: number, quote: '"' | "'"): { readonly 
           value: source.slice(start + openingLength, index),
           start,
           end: index + 3,
-          interpolated: true
+          interpolated: true,
+          quote
         },
         nextIndex: index + 3
       };
@@ -1429,7 +1601,8 @@ function lexString(source: string, start: number, quote: '"' | "'"): { readonly 
           value: source.slice(start + openingLength, index),
           start,
           end: index + 1,
-          interpolated
+          interpolated,
+          quote
         },
         nextIndex: index + 1
       };
@@ -1453,13 +1626,17 @@ function locateBlocks(tokens: readonly GradleToken[]): readonly InternalGradleBl
   const stack: { readonly openIndex: number; readonly block: Omit<InternalGradleBlock, 'closeIndex' | 'bodyEnd' | 'end'> | null }[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
-    if (token.value === '{') {
+    if (token.kind === 'symbol' && token.value === '{') {
       const nameToken = tokens[index - 1];
       const previous = tokens[index - 2];
       const canBeBlock =
         nameToken?.kind === 'identifier' &&
-        previous?.value !== '.' &&
-        (previous === undefined || previous.kind === 'newline' || previous.value === '{' || previous.value === '}' || previous.value === ';');
+        (previous?.kind !== 'symbol' || previous.value !== '.') &&
+        (
+          previous === undefined ||
+          previous.kind === 'newline' ||
+          (previous.kind === 'symbol' && (previous.value === '{' || previous.value === '}' || previous.value === ';'))
+        );
       const depth = stack.length;
       const block = canBeBlock
         ? {
@@ -1474,7 +1651,7 @@ function locateBlocks(tokens: readonly GradleToken[]): readonly InternalGradleBl
       stack.push({ openIndex: index, block });
       continue;
     }
-    if (token.value === '}') {
+    if (token.kind === 'symbol' && token.value === '}') {
       const opening = stack.pop();
       if (opening === undefined) {
         throw new PerformanceGradleError('GRADLE_SOURCE_INVALID', 'Unexpected closing Gradle brace.');
@@ -1604,14 +1781,14 @@ function hasPerformanceOwnershipMarker(source: string): boolean {
 }
 
 function matchingParen(tokens: readonly GradleToken[], openIndex: number): number | null {
-  if (tokens[openIndex]?.value !== '(') {
+  if (tokens[openIndex]?.kind !== 'symbol' || tokens[openIndex]?.value !== '(') {
     return null;
   }
   let depth = 0;
   for (let index = openIndex; index < tokens.length; index += 1) {
-    if (tokens[index]?.value === '(') {
+    if (tokens[index]?.kind === 'symbol' && tokens[index]?.value === '(') {
       depth += 1;
-    } else if (tokens[index]?.value === ')') {
+    } else if (tokens[index]?.kind === 'symbol' && tokens[index]?.value === ')') {
       depth -= 1;
       if (depth === 0) {
         return index;
@@ -1619,25 +1796,6 @@ function matchingParen(tokens: readonly GradleToken[], openIndex: number): numbe
     }
   }
   return null;
-}
-
-function parseCommaSeparatedStringTokens(tokens: readonly GradleToken[]): readonly string[] | null {
-  const values: string[] = [];
-  let expectString = true;
-  for (const token of tokens) {
-    if (expectString) {
-      if (token.kind !== 'string' || token.interpolated) {
-        return null;
-      }
-      values.push(token.value);
-      expectString = false;
-    } else if (token.value === ',') {
-      expectString = true;
-    } else {
-      return null;
-    }
-  }
-  return values.length > 0 && !expectString ? values : null;
 }
 
 function assertContainedPath(root: string, candidate: string): string {

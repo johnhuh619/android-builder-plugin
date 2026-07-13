@@ -336,6 +336,160 @@ describe('strict performance Gradle project inspection', () => {
     });
   });
 
+  it('accepts the generated static KTS settings grammar', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', [
+      'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }',
+      'dependencyResolutionManagement {',
+      '  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)',
+      '  repositories { google(); mavenCentral() }',
+      '}',
+      'rootProject.name = "fixture"',
+      'include(":app")'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({
+      state: 'accepted',
+      target: { projectPath: ':app', directory: { path: join(root, 'app') } }
+    });
+  });
+
+  it('rejects a Groovy command-form include in Kotlin settings', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', ktsSettings().replace('include(":app")', "include ':app'"));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it('rejects a string token that imitates a comma delimiter in Kotlin settings', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', ktsSettings().replace('include(":app")', 'include(":app" "," ":other")'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it('rejects a string token that imitates an include closing parenthesis', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', ktsSettings().replace('include(":app")', 'include(":app" ")" ;'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it('rejects a string token that imitates a plugin repository statement separator', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', [
+      'pluginManagement { repositories { google() ";" mavenCentral() } }',
+      'include(":app")'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'PLUGIN_REPOSITORY_UNSUPPORTED' });
+  });
+
+  it('rejects a Groovy single-quoted root name in Kotlin settings', () => {
+    const root = createKtsFixture();
+    write(
+      root,
+      'settings.gradle.kts',
+      ktsSettings().replace('include(":app")', "rootProject.name = 'fixture'\ninclude(\":app\")")
+    );
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
+  });
+
+  it('rejects a regular Kotlin string literal with a raw newline', () => {
+    const root = createKtsFixture();
+    write(
+      root,
+      'settings.gradle.kts',
+      ktsSettings().replace('include(":app")', [
+        'rootProject.name = "fi',
+        'xture"',
+        'include(":app")'
+      ].join('\n'))
+    );
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
+  });
+
+  it('rejects a Groovy single-quoted projectDir mapping in Kotlin settings', () => {
+    const root = createKtsFixture();
+    write(
+      root,
+      'settings.gradle.kts',
+      [ktsSettings(), "project(':app').projectDir = file('alternate')"].join('\n')
+    );
+    write(root, 'alternate/build.gradle.kts', appKts());
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+  });
+
+  it('rejects a direct projectDir mapping for a module that was not included', () => {
+    const root = createKtsFixture();
+    write(
+      root,
+      'settings.gradle.kts',
+      [ktsSettings(), 'project(":unlisted").projectDir = file("alternate")'].join('\n')
+    );
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+  });
+
+  it('rejects a nested included module path whose implicit parent is not inspected', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', ktsSettings().replace('include(":app")', 'include(":app:child")'));
+    write(root, 'app/child/build.gradle.kts', appKts());
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it.each([
+    [
+      'a reflection-based projectDir mutation',
+      "def descriptor=findProject(':app'); descriptor.class.getMethod('setProjectDir', File).invoke(descriptor,file('alternate'))"
+    ],
+    [
+      'a findProject buildFileName mutation',
+      "findProject(':app').buildFileName = 'alternate.gradle'"
+    ]
+  ])('rejects %s instead of inspecting the default app build', (_label, mutation) => {
+    const root = createGroovyFixture();
+    write(root, 'settings.gradle', [
+      'pluginManagement {',
+      '  repositories {',
+      '    google()',
+      '    mavenCentral()',
+      '    gradlePluginPortal()',
+      '  }',
+      '}',
+      "include ':app'",
+      mutation
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
+  });
+
   it('rejects a dynamic Groovy projectDir member rather than defaulting the target directory', () => {
     const root = createGroovyFixture();
     write(root, 'settings.gradle', [
@@ -371,7 +525,7 @@ describe('strict performance Gradle project inspection', () => {
 
     const result = inspectPerformanceGradle({ cwd: root });
 
-    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
   });
 
   it('accepts a direct literal Groovy projectDir mapping', () => {
@@ -405,6 +559,23 @@ describe('strict performance Gradle project inspection', () => {
       state: 'accepted',
       target: { directory: { path: join(root, 'alternate') } }
     });
+  });
+
+  it.each([
+    ['a catalog alias', 'alias(libs.plugins.android.application) apply false'],
+    ['a direct plugin id', 'id("com.android.application") apply false']
+  ])('does not select a target with %s', (_label, declaration) => {
+    const root = createKtsFixture();
+    write(root, 'app/build.gradle.kts', [
+      'plugins {',
+      '  ' + declaration,
+      '}',
+      'dependencies {}'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'AMBIGUOUS_TARGET_MODULE' });
   });
 
   it.each([
@@ -471,7 +642,7 @@ describe('strict performance Gradle project inspection', () => {
 
     const result = inspectPerformanceGradle({ cwd: root });
 
-    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
   });
 
   it('rejects excessive static includes before fanning out module path reads', () => {
@@ -510,6 +681,6 @@ describe('strict performance Gradle project inspection', () => {
 
     const result = inspectPerformanceGradle({ cwd: root });
 
-    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
   });
 });
