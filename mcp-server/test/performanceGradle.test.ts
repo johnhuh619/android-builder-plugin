@@ -1,8 +1,27 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const secureTraversalRace = vi.hoisted(() => ({
+  beforeSpawn: undefined as (() => void) | undefined
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const childProcess = await importOriginal<typeof import('node:child_process')>();
+
+  return {
+    ...childProcess,
+    spawnSync: (...args: Parameters<typeof childProcess.spawnSync>) => {
+      const beforeSpawn = secureTraversalRace.beforeSpawn;
+      secureTraversalRace.beforeSpawn = undefined;
+      beforeSpawn?.();
+      return childProcess.spawnSync(...args);
+    }
+  };
+});
+
 import {
   inspectPerformanceGradle,
   readPerformancePathText,
@@ -13,6 +32,7 @@ import {
 const temporaryDirectories: string[] = [];
 
 afterEach(() => {
+  secureTraversalRace.beforeSpawn = undefined;
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -176,6 +196,34 @@ describe('strict performance Gradle scanner', () => {
     expect(result).toEqual(expect.objectContaining({ ok: false, reason: expect.stringContaining('exactly one') }));
   });
 
+  it('does not parse a plugins block embedded in a Groovy slashy string', () => {
+    const result = scanStaticGradleBlocks([
+      '/',
+      'plugins {',
+      '  id("com.android.application")',
+      '}',
+      '/'
+    ].join('\n'));
+
+    expect(result).toEqual(expect.objectContaining({ ok: false, reason: expect.stringMatching(/slash/i) }));
+  });
+
+  it('ignores a plugins block inside a nested Kotlin block comment', () => {
+    const result = scanStaticGradleBlocks([
+      '/* outer comment',
+      '  /* nested comment */',
+      '  plugins { id("com.android.application") }',
+      '*/',
+      'dependencies { implementation(libs.androidx.activity.compose) }'
+    ].join('\n'));
+
+    expect(result).toMatchObject({ ok: true });
+    if (!result.ok) {
+      throw new Error(result.reason);
+    }
+    expect(result.blocks.map((block) => block.name)).toEqual(['dependencies']);
+  });
+
   it('snapshots regular files with JSON-safe identity and a byte hash', () => {
     const root = temporaryDirectory();
     const path = join(root, 'app', 'build.gradle.kts');
@@ -207,6 +255,23 @@ describe('strict performance Gradle scanner', () => {
 
     expect(() => readPerformancePathText(root, join(root, 'linked-app', 'build.gradle.kts'))).toThrow(/symlink/i);
   });
+
+  it.runIf(process.platform !== 'win32')('rejects an injected parent-directory swap before it can traverse a same-inode external file', () => {
+    const root = temporaryDirectory();
+    const external = temporaryDirectory();
+    const originalDirectory = join(root, 'app');
+    const originalFile = join(originalDirectory, 'build.gradle.kts');
+    const externalFile = join(external, 'build.gradle.kts');
+    write(root, 'app/build.gradle.kts', 'plugins { id("com.android.application") }\n');
+    linkSync(originalFile, externalFile);
+
+    secureTraversalRace.beforeSpawn = () => {
+      renameSync(originalDirectory, join(root, 'app-before-swap'));
+      symlinkSync(external, originalDirectory);
+    };
+
+    expect(() => readPerformancePathText(root, originalFile)).toThrow(/symlink|race|secure/i);
+  });
 });
 
 describe('strict performance Gradle project inspection', () => {
@@ -234,6 +299,26 @@ describe('strict performance Gradle project inspection', () => {
       expect.objectContaining({ path: join(root, 'performance-benchmark'), exists: false }),
       expect.objectContaining({ path: join(root, '.android-performance', 'config.json'), exists: false })
     ]));
+  });
+
+  it('returns serializable Gradle evidence without exposing source text', () => {
+    const root = createKtsFixture();
+    write(root, 'build.gradle.kts', [
+      '// confidential-gradle-source-sentinel',
+      'plugins {',
+      '  alias(libs.plugins.android.application) apply false',
+      '}'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(JSON.stringify(result)).not.toContain('confidential-gradle-source-sentinel');
+    if (result.state !== 'accepted') {
+      throw new Error(result.message);
+    }
+    expect('source' in result.settings).toBe(false);
+    expect('source' in result.rootBuild).toBe(false);
+    expect('source' in result.target.build).toBe(false);
   });
 
   it('accepts a static direct Groovy root plugin declaration for the same proven tuple', () => {
@@ -301,5 +386,39 @@ describe('strict performance Gradle project inspection', () => {
     const result = inspectPerformanceGradle({ cwd: root });
 
     expect(result).toMatchObject({ state: 'rejected', code: 'PATH_OUTSIDE_PROJECT_ROOT' });
+  });
+
+  it.each([
+    ['a receiver-qualified include', `${ktsSettings().replace('include(":app")', 'helper.include(":app")')}`],
+    ['a nested include', `${ktsSettings().replace('include(":app")', 'if (true) { include(":app") }')}`]
+  ])('rejects %s instead of treating it as a static settings inclusion', (_label, settings) => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', settings);
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_INCLUDE_UNSUPPORTED' });
+  });
+
+  it('rejects a projectDir mapping with a literal prefix followed by a dynamic expression', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', `${ktsSettings()}\nproject(":app").projectDir = file("app").resolve("../outside")\n`);
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
+  });
+
+  it('rejects an indirect projectDir assignment instead of defaulting to the module path', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', [
+      ktsSettings(),
+      'val appProject = project(":app")',
+      'appProject.projectDir = file("app")'
+    ].join('\n'));
+
+    const result = inspectPerformanceGradle({ cwd: root });
+
+    expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_PROJECT_DIR_UNSUPPORTED' });
   });
 });

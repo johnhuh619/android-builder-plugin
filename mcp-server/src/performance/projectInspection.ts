@@ -3,15 +3,13 @@ import { parsePerformanceConfig } from './config.js';
 import type { PerformanceConfig } from './types.js';
 import {
   PERFORMANCE_BENCHMARK_MODULE,
-  PERFORMANCE_SETUP_MARKER,
   inspectPerformanceGradle,
-  inspectStaticGradleFile,
-  literalGradleProperty,
+  inspectPerformanceBenchmarkBuild,
   readPerformancePathText,
   snapshotPerformancePath,
   type ExistingPerformancePathSnapshot,
   type GradlePluginDeclaration,
-  type InspectedGradleFile,
+  type PerformanceBenchmarkBuildInspection,
   type PerformancePathSnapshot,
   type StrictGradleInspection
 } from '../project/performanceGradle.js';
@@ -31,20 +29,38 @@ export type PerformanceConfigInspection =
       readonly state: 'valid';
       readonly path: string;
       readonly snapshot: ExistingPerformancePathSnapshot;
+    }
+  | { readonly state: 'invalid'; readonly path: string; readonly message: string };
+
+type InternalPerformanceConfigInspection =
+  | { readonly state: 'missing'; readonly path: string; readonly snapshot: PerformancePathSnapshot }
+  | {
+      readonly state: 'valid';
+      readonly path: string;
+      readonly snapshot: ExistingPerformancePathSnapshot;
       readonly config: PerformanceConfig;
     }
   | { readonly state: 'invalid'; readonly path: string; readonly message: string };
 
 export type BenchmarkSetupInspection =
-  | { readonly state: 'absent' }
+  | { readonly state: 'absent'; readonly benchmarkBuildSnapshot: null }
   | {
       readonly state: 'recognized';
       readonly ownership: 'plugin_owned' | 'recognized_external';
       readonly benchmarkModule: typeof PERFORMANCE_BENCHMARK_MODULE;
       readonly targetModule: string;
+      readonly benchmarkBuildSnapshot: ExistingPerformancePathSnapshot;
     }
-  | { readonly state: 'partial'; readonly signals: readonly string[] }
-  | { readonly state: 'user_owned'; readonly signals: readonly string[] };
+  | {
+      readonly state: 'partial';
+      readonly signals: readonly string[];
+      readonly benchmarkBuildSnapshot: ExistingPerformancePathSnapshot | null;
+    }
+  | {
+      readonly state: 'user_owned';
+      readonly signals: readonly string[];
+      readonly benchmarkBuildSnapshot: ExistingPerformancePathSnapshot | null;
+    };
 
 export interface PerformanceProjectInspection {
   readonly status: PerformanceProjectInspectionStatus;
@@ -58,8 +74,9 @@ export interface PerformanceProjectInspection {
 
 export function inspectPerformanceProject(input: { readonly cwd: string }): PerformanceProjectInspection {
   const projectRoot = resolve(input.cwd);
-  const configuration = inspectConfiguration(projectRoot);
-  const targetModule = configuration.state === 'valid' ? configuration.config.target.module : undefined;
+  const internalConfiguration = inspectConfiguration(projectRoot);
+  const configuration = publicConfiguration(internalConfiguration);
+  const targetModule = internalConfiguration.state === 'valid' ? internalConfiguration.config.target.module : undefined;
   const gradle = inspectPerformanceGradle({ cwd: projectRoot, ...(targetModule === undefined ? {} : { targetModule }) });
 
   if (gradle.state === 'rejected') {
@@ -68,7 +85,7 @@ export function inspectPerformanceProject(input: { readonly cwd: string }): Perf
       projectRoot,
       configuration,
       gradle,
-      setup: { state: 'absent' },
+      setup: { state: 'absent', benchmarkBuildSnapshot: null },
       lintTask: null,
       nextActions: manualRoute(gradle.message)
     });
@@ -80,14 +97,29 @@ export function inspectPerformanceProject(input: { readonly cwd: string }): Perf
       projectRoot: gradle.projectRoot.path,
       configuration,
       gradle,
-      setup: { state: 'absent' },
+      setup: { state: 'absent', benchmarkBuildSnapshot: null },
       lintTask: null,
       nextActions: manualRoute(configuration.message)
     });
   }
 
-  const setup = inspectBenchmarkSetup(gradle);
-  const lintTask = configuration.state === 'valid' ? lintTaskFor(gradle.target.projectPath, configuration.config.target.variant) : null;
+  const lintTask = internalConfiguration.state === 'valid'
+    ? lintTaskFor(gradle.target.projectPath, internalConfiguration.config.target.variant)
+    : null;
+  let setup: BenchmarkSetupInspection;
+  try {
+    setup = inspectBenchmarkSetup(gradle);
+  } catch {
+    return freezeInspection({
+      status: 'unsupported',
+      projectRoot: gradle.projectRoot.path,
+      configuration,
+      gradle,
+      setup: { state: 'absent', benchmarkBuildSnapshot: null },
+      lintTask,
+      nextActions: manualRoute('The benchmark build could not be inspected safely.')
+    });
+  }
 
   if (setup.state === 'partial' || setup.state === 'user_owned') {
     return freezeInspection({
@@ -154,7 +186,7 @@ export function inspectPerformanceProject(input: { readonly cwd: string }): Perf
   });
 }
 
-function inspectConfiguration(projectRoot: string): PerformanceConfigInspection {
+function inspectConfiguration(projectRoot: string): InternalPerformanceConfigInspection {
   const path = join(projectRoot, PERFORMANCE_CONFIG_PATH);
   try {
     const read = readPerformancePathText(projectRoot, path);
@@ -164,16 +196,16 @@ function inspectConfiguration(projectRoot: string): PerformanceConfigInspection 
     let input: unknown;
     try {
       input = JSON.parse(read.text) as unknown;
-    } catch (error: unknown) {
+    } catch {
       return Object.freeze({
         state: 'invalid' as const,
         path,
-        message: `Invalid JSON in ${path}: ${errorMessage(error)}`
+        message: `Invalid JSON in ${path}.`
       });
     }
     const parsed = parsePerformanceConfig(input);
     if (!parsed.ok) {
-      return Object.freeze({ state: 'invalid' as const, path, message: parsed.stderrTail });
+      return Object.freeze({ state: 'invalid' as const, path, message: `Invalid performance configuration at ${path}.` });
     }
     return Object.freeze({
       state: 'valid' as const,
@@ -184,6 +216,17 @@ function inspectConfiguration(projectRoot: string): PerformanceConfigInspection 
   } catch (error: unknown) {
     return Object.freeze({ state: 'invalid' as const, path, message: errorMessage(error) });
   }
+}
+
+function publicConfiguration(configuration: InternalPerformanceConfigInspection): PerformanceConfigInspection {
+  if (configuration.state !== 'valid') {
+    return configuration;
+  }
+  return Object.freeze({
+    state: 'valid' as const,
+    path: configuration.path,
+    snapshot: configuration.snapshot
+  });
 }
 
 function inspectBenchmarkSetup(gradle: Extract<StrictGradleInspection, { state: 'accepted' }>): BenchmarkSetupInspection {
@@ -202,22 +245,24 @@ function inspectBenchmarkSetup(gradle: Extract<StrictGradleInspection, { state: 
 
   if (!included && !directory.exists) {
     return baseSignals.length === 0
-      ? Object.freeze({ state: 'absent' as const })
-      : Object.freeze({ state: 'partial' as const, signals: freezeStrings(baseSignals) });
+      ? Object.freeze({ state: 'absent' as const, benchmarkBuildSnapshot: null })
+      : Object.freeze({ state: 'partial' as const, signals: freezeStrings(baseSignals), benchmarkBuildSnapshot: null });
   }
 
   if (!directory.exists || directory.kind !== 'directory') {
     return Object.freeze({
       state: included || baseSignals.length > 0 ? 'partial' as const : 'user_owned' as const,
-      signals: freezeStrings([...baseSignals, 'benchmark module path'])
+      signals: freezeStrings([...baseSignals, 'benchmark module path']),
+      benchmarkBuildSnapshot: null
     });
   }
 
-  const build = inspectBenchmarkBuild(gradle.projectRoot.path, directory.path);
+  const build = inspectPerformanceBenchmarkBuild(gradle.projectRoot.path, directory.path);
   if (build === null) {
     return Object.freeze({
       state: included || baseSignals.length > 0 ? 'partial' as const : 'user_owned' as const,
-      signals: freezeStrings([...baseSignals, 'benchmark module'])
+      signals: freezeStrings([...baseSignals, 'benchmark module']),
+      benchmarkBuildSnapshot: null
     });
   }
 
@@ -226,34 +271,19 @@ function inspectBenchmarkSetup(gradle: Extract<StrictGradleInspection, { state: 
   if (complete) {
     return Object.freeze({
       state: 'recognized' as const,
-      ownership: hasOwnershipMarker(build.source) ? 'plugin_owned' as const : 'recognized_external' as const,
+      ownership: build.hasOwnershipMarker ? 'plugin_owned' as const : 'recognized_external' as const,
       benchmarkModule: PERFORMANCE_BENCHMARK_MODULE,
-      targetModule: gradle.target.projectPath
+      targetModule: gradle.target.projectPath,
+      benchmarkBuildSnapshot: build.snapshot
     });
   }
 
-  const marker = hasOwnershipMarker(build.source);
+  const marker = build.hasOwnershipMarker;
   return Object.freeze({
     state: marker || included || baseSignals.length > 0 ? 'partial' as const : 'user_owned' as const,
-    signals: freezeStrings(signals.length > 0 ? signals : ['benchmark module'])
+    signals: freezeStrings(signals.length > 0 ? signals : ['benchmark module']),
+    benchmarkBuildSnapshot: build.snapshot
   });
-}
-
-function inspectBenchmarkBuild(projectRoot: string, directory: string): InspectedGradleFile | null {
-  const paths = ['build.gradle.kts', 'build.gradle'].map((name) => join(directory, name));
-  try {
-    const snapshots = paths.map((path) => readPerformancePathText(projectRoot, path));
-    const existing = snapshots.filter(
-      (snapshot): snapshot is { readonly snapshot: ExistingPerformancePathSnapshot; readonly text: string } =>
-        snapshot.snapshot.exists && snapshot.snapshot.kind === 'file' && snapshot.text !== null
-    );
-    if (existing.length !== 1) {
-      return null;
-    }
-    return inspectStaticGradleFile(projectRoot, existing[0]!.snapshot.path);
-  } catch {
-    return null;
-  }
 }
 
 function setupSignalsWithoutBenchmark(
@@ -280,7 +310,7 @@ function setupSignalsWithoutBenchmark(
   ) {
     signals.push('baselineProfile project dependency');
   }
-  if (hasOwnershipMarker(gradle.settings.source) || hasOwnershipMarker(gradle.rootBuild.source) || hasOwnershipMarker(gradle.target.build.source)) {
+  if (gradle.ownershipMarkers.settings || gradle.ownershipMarkers.rootBuild || gradle.ownershipMarkers.targetBuild) {
     signals.push('plugin ownership marker');
   }
   return signals;
@@ -288,7 +318,7 @@ function setupSignalsWithoutBenchmark(
 
 function benchmarkSetupSignals(
   _gradle: Extract<StrictGradleInspection, { state: 'accepted' }>,
-  benchmark: InspectedGradleFile
+  benchmark: PerformanceBenchmarkBuildInspection
 ): string[] {
   const signals: string[] = [];
   if (hasPlugin(benchmark.plugins, 'com.android.test')) {
@@ -297,10 +327,10 @@ function benchmarkSetupSignals(
   if (hasPlugin(benchmark.plugins, 'androidx.baselineprofile')) {
     signals.push('benchmark Baseline Profile plugin');
   }
-  if (literalGradleProperty(benchmark, 'android', 'targetProjectPath') !== null) {
+  if (benchmark.targetProjectPath !== null) {
     signals.push('literal targetProjectPath');
   }
-  if (hasOwnershipMarker(benchmark.source)) {
+  if (benchmark.hasOwnershipMarker) {
     signals.push('plugin ownership marker');
   }
   return signals;
@@ -309,7 +339,7 @@ function benchmarkSetupSignals(
 function isCompleteSetup(
   gradle: Extract<StrictGradleInspection, { state: 'accepted' }>,
   included: boolean,
-  benchmark: InspectedGradleFile
+  benchmark: PerformanceBenchmarkBuildInspection
 ): boolean {
   return (
     included &&
@@ -319,7 +349,7 @@ function isCompleteSetup(
     hasPluginWithVersion(gradle.rootBuild.plugins, 'androidx.baselineprofile', BENCHMARK_PLUGIN_VERSION) &&
     hasPlugin(gradle.target.build.plugins, 'com.android.application') &&
     hasPlugin(gradle.target.build.plugins, 'androidx.baselineprofile') &&
-    literalGradleProperty(benchmark, 'android', 'targetProjectPath') === gradle.target.projectPath &&
+    benchmark.targetProjectPath === gradle.target.projectPath &&
     gradle.target.build.dependencies.some(
       (dependency) => dependency.configuration === 'baselineProfile' && dependency.projectPath === PERFORMANCE_BENCHMARK_MODULE
     )
@@ -340,10 +370,6 @@ function hasPluginWithVersion(
   version: string
 ): boolean {
   return plugins.some((plugin) => plugin.id === pluginId && plugin.version === version && plugin.applyFalse);
-}
-
-function hasOwnershipMarker(source: string): boolean {
-  return source.split(/\r?\n/).some((line) => line.trim() === `// ${PERFORMANCE_SETUP_MARKER}`);
 }
 
 function lintTaskFor(module: string, variant: string): string {

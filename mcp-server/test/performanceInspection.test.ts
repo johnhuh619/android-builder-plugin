@@ -35,13 +35,13 @@ function write(root: string, path: string, contents: string): void {
   writeFileSync(output, contents, 'utf8');
 }
 
-function performanceConfig(targetModule = ':app'): string {
+function performanceConfig(targetModule = ':app', applicationId = 'com.example.performance'): string {
   return JSON.stringify({
     schemaVersion: 1,
     target: {
       module: targetModule,
       variant: 'release',
-      applicationId: 'com.example.performance'
+      applicationId
     },
     devicePolicy: {
       requirePhysicalDevice: true,
@@ -239,7 +239,7 @@ describe('read-only performance project inspection', () => {
 
     expect(result).toMatchObject({
       status: 'recognized',
-      configuration: { state: 'valid', config: { target: { module: ':app' } } },
+      configuration: { state: 'valid', path: join(root, '.android-performance', 'config.json') },
       setup: {
         state: 'recognized',
         ownership: 'plugin_owned',
@@ -258,6 +258,77 @@ describe('read-only performance project inspection', () => {
     expect(result).toMatchObject({
       status: 'recognized',
       setup: { state: 'recognized', ownership: 'recognized_external' }
+    });
+  });
+
+  it.each([
+    [
+      'a block comment',
+      [
+        '/*',
+        '// androidbuildmcp:performance-setup:v1',
+        '*/'
+      ].join('\n')
+    ],
+    [
+      'a multiline string',
+      [
+        'val note = """',
+        '// androidbuildmcp:performance-setup:v1',
+        '"""'
+      ].join('\n')
+    ]
+  ])('returns an unsupported/manual result for an ownership marker hidden in %s', (_label, hiddenMarker) => {
+    const root = createKtsFixture();
+    addCompleteSetup(root, false);
+    write(root, 'performance-benchmark/build.gradle.kts', [
+      'plugins {',
+      '  id("com.android.test")',
+      '  id("androidx.baselineprofile")',
+      '}',
+      '',
+      hiddenMarker,
+      '',
+      'android {',
+      '  targetProjectPath = ":app"',
+      '}',
+      '',
+      'dependencies {',
+      '  implementation("androidx.test:runner:1.6.2")',
+      '}'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.status).toBe('unsupported');
+    expect(result.nextActions.join(' ')).toMatch(/manual/i);
+  });
+
+  it('returns a safe configuration projection without serializing the full parsed config', () => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    write(root, '.android-performance/config.json', performanceConfig(':app', 'com.example.private-config-only'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.configuration).toMatchObject({ state: 'valid' });
+    expect('config' in result.configuration).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('com.example.private-config-only');
+  });
+
+  it('surfaces the immutable benchmark build snapshot used for ownership and completeness checks', () => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.setup).toMatchObject({
+      benchmarkBuildSnapshot: {
+        exists: true,
+        kind: 'file',
+        path: join(root, 'performance-benchmark', 'build.gradle.kts'),
+        sha256: expect.any(String)
+      }
     });
   });
 
@@ -307,6 +378,54 @@ describe('read-only performance project inspection', () => {
     expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
   });
 
+  it.each([
+    ['a Kotlin local declaration', '  val targetProjectPath = ":app"'],
+    ['a receiver-qualified property', '  other.targetProjectPath = ":app"']
+  ])('does not accept targetProjectPath from %s', (_label, targetProjectPath) => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    write(root, 'performance-benchmark/build.gradle.kts', [
+      '// androidbuildmcp:performance-setup:v1',
+      'plugins {',
+      '  id("com.android.test")',
+      '  id("androidx.baselineprofile")',
+      '}',
+      '',
+      'android {',
+      targetProjectPath,
+      '}',
+      '',
+      'dependencies { implementation("androidx.test:runner:1.6.2") }'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
+  });
+
+  it('rejects an otherwise-valid targetProjectPath when a qualified duplicate is also present', () => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    write(root, 'performance-benchmark/build.gradle.kts', [
+      '// androidbuildmcp:performance-setup:v1',
+      'plugins {',
+      '  id("com.android.test")',
+      '  id("androidx.baselineprofile")',
+      '}',
+      '',
+      'android {',
+      '  targetProjectPath = ":app"',
+      '  other.targetProjectPath = ":app"',
+      '}',
+      '',
+      'dependencies { implementation("androidx.test:runner:1.6.2") }'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result).toMatchObject({ status: 'ownership_conflict', setup: { state: 'partial' } });
+  });
+
   it('treats a malformed partial benchmark chain as an ownership conflict', () => {
     const root = createKtsFixture();
     write(root, 'settings.gradle.kts', [
@@ -327,6 +446,42 @@ describe('read-only performance project inspection', () => {
       throw new Error('expected partial setup');
     }
     expect(result.setup.signals).toEqual(expect.arrayContaining(['settings include', 'com.android.test']));
+  });
+
+  it('returns unsupported/manual when the benchmark build has an unsupported static declaration', () => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    write(root, 'performance-benchmark/build.gradle.kts', [
+      '// androidbuildmcp:performance-setup:v1',
+      'plugins {',
+      '  id(pluginId)',
+      '}',
+      '',
+      'android {',
+      '  targetProjectPath = ":app"',
+      '}',
+      '',
+      'dependencies { implementation("androidx.test:runner:1.6.2") }'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.status).toBe('unsupported');
+    expect(result.nextActions.join(' ')).toMatch(/manual/i);
+  });
+
+  it.runIf(process.platform !== 'win32')('returns unsupported/manual when the benchmark build path is a symlink', () => {
+    const root = createKtsFixture();
+    const external = temporaryDirectory();
+    addCompleteSetup(root);
+    write(external, 'build.gradle.kts', 'plugins { id("com.android.test") }\ndependencies {}\n');
+    rmSync(join(root, 'performance-benchmark', 'build.gradle.kts'));
+    symlinkSync(join(external, 'build.gradle.kts'), join(root, 'performance-benchmark', 'build.gradle.kts'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.status).toBe('unsupported');
+    expect(result.nextActions.join(' ')).toMatch(/manual/i);
   });
 
   it('treats root or target benchmark signals without a benchmark module as a partial ownership conflict', () => {
@@ -407,6 +562,19 @@ describe('read-only performance project inspection', () => {
     const result = inspectPerformanceProject({ cwd: root });
 
     expect(result).toMatchObject({ status: 'unsupported', gradle: { state: 'rejected', code: 'ROOT_APP_UNSUPPORTED' } });
+  });
+
+  it('does not expose an unnormalized Gradle literal in rejected inspection results', () => {
+    const root = createKtsFixture();
+    write(root, 'settings.gradle.kts', [
+      'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }',
+      'include(":private-gradle-literal/escape")'
+    ].join('\n'));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result).toMatchObject({ status: 'unsupported', gradle: { state: 'rejected' } });
+    expect(JSON.stringify(result)).not.toContain('private-gradle-literal');
   });
 
   it('rejects a configured target whose static projectDir mapping escapes the root', () => {
@@ -504,5 +672,15 @@ describe('read-only performance project inspection', () => {
 
     expect(result).toMatchObject({ status: 'unsupported', configuration: { state: 'invalid' } });
     expect(tree(root)).toEqual(before);
+  });
+
+  it('does not serialize malformed configuration text through parser error messages', () => {
+    const root = createKtsFixture();
+    write(root, '.android-performance/config.json', 'private-invalid-config-sentinel');
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result).toMatchObject({ status: 'unsupported', configuration: { state: 'invalid' } });
+    expect(JSON.stringify(result)).not.toContain('private-in');
   });
 });

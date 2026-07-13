@@ -1,14 +1,5 @@
-import { createHash } from 'node:crypto';
-import {
-  closeSync,
-  constants,
-  fstatSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  type BigIntStats
-} from 'node:fs';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const PERFORMANCE_BENCHMARK_MODULE = ':performance-benchmark' as const;
 export const PERFORMANCE_SETUP_MARKER = 'androidbuildmcp:performance-setup:v1' as const;
@@ -64,10 +55,22 @@ export interface GradleDependencyDeclaration {
 export interface InspectedGradleFile {
   readonly snapshot: ExistingPerformancePathSnapshot;
   readonly dsl: GradleDsl;
-  readonly source: string;
-  readonly blocks: readonly StaticGradleBlock[];
   readonly plugins: readonly GradlePluginDeclaration[];
   readonly dependencies: readonly GradleDependencyDeclaration[];
+}
+
+/**
+ * Raw source and block offsets are deliberately internal: inspection results are
+ * serialized by MCP callers and must never disclose Gradle source text.
+ */
+interface ParsedGradleFile extends InspectedGradleFile {
+  readonly source: string;
+  readonly blocks: readonly StaticGradleBlock[];
+}
+
+export interface PerformanceBenchmarkBuildInspection extends InspectedGradleFile {
+  readonly targetProjectPath: string | null;
+  readonly hasOwnershipMarker: boolean;
 }
 
 export interface StrictGradleModule {
@@ -100,6 +103,11 @@ export interface AcceptedPerformanceGradleInspection {
   readonly projectRoot: ExistingPerformancePathSnapshot;
   readonly settings: InspectedGradleFile;
   readonly rootBuild: InspectedGradleFile;
+  readonly ownershipMarkers: {
+    readonly settings: boolean;
+    readonly rootBuild: boolean;
+    readonly targetBuild: boolean;
+  };
   readonly wrapper: ExistingPerformancePathSnapshot;
   readonly target: StrictGradleModule;
   readonly includedModules: readonly string[];
@@ -166,38 +174,24 @@ class PerformanceGradleError extends Error {
 export function snapshotPerformancePath(projectRoot: string, candidate: string): PerformancePathSnapshot {
   const root = resolve(projectRoot);
   const path = assertContainedPath(root, candidate);
-  const existing = inspectPathWithoutFollowingLinks(root, path);
-
-  if (existing === null) {
+  const read = securelyReadPerformancePath(root, path, false);
+  if (!read.exists) {
     return freezeSnapshot({ path, exists: false });
   }
-
-  if (existing.isDirectory()) {
-    return freezeSnapshot(snapshotFromStats(path, existing, 'directory', null));
-  }
-
-  if (!existing.isFile()) {
-    throw new PerformanceGradleError('UNSAFE_PATH_KIND', `Refusing non-regular path: ${path}`);
-  }
-
-  const read = readExistingRegularFile(path, existing);
-  return freezeSnapshot(snapshotFromStats(path, read.stats, 'file', sha256(read.buffer)));
+  return freezeSnapshot(snapshotFromSecureRead(path, read));
 }
 
 export function readPerformancePathText(projectRoot: string, candidate: string): ReadPerformancePathTextResult {
   const root = resolve(projectRoot);
   const path = assertContainedPath(root, candidate);
-  const existing = inspectPathWithoutFollowingLinks(root, path);
-
-  if (existing === null) {
+  const read = securelyReadPerformancePath(root, path, true);
+  if (!read.exists) {
     return Object.freeze({ snapshot: freezeSnapshot({ path, exists: false }), text: null });
   }
-  if (!existing.isFile()) {
+  if (read.kind !== 'file' || read.buffer === null) {
     throw new PerformanceGradleError('UNSAFE_PATH_KIND', `Expected a regular file: ${path}`);
   }
-
-  const read = readExistingRegularFile(path, existing);
-  const snapshot = freezeSnapshot(snapshotFromStats(path, read.stats, 'file', sha256(read.buffer)));
+  const snapshot = freezeSnapshot(snapshotFromSecureRead(path, read));
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(read.buffer);
@@ -294,13 +288,18 @@ export function inspectPerformanceGradle(input: {
     return freezeAccepted({
       state: 'accepted',
       projectRoot: rootSnapshot,
-      settings: settingsFile,
-      rootBuild: rootBuildFile,
+      settings: publicGradleFile(settingsFile),
+      rootBuild: publicGradleFile(rootBuildFile),
+      ownershipMarkers: Object.freeze({
+        settings: hasPerformanceOwnershipMarker(settingsFile.source),
+        rootBuild: hasPerformanceOwnershipMarker(rootBuildFile.source),
+        targetBuild: hasPerformanceOwnershipMarker(targetBuildFile.source)
+      }),
       wrapper,
       target: Object.freeze({
         projectPath: targetPath,
         directory: targetDirectory,
-        build: targetBuildFile,
+        build: publicGradleFile(targetBuildFile),
         dsl: targetBuildFile.dsl
       }),
       includedModules: freezeArray([...settingsLayout.includedModules]),
@@ -309,7 +308,7 @@ export function inspectPerformanceGradle(input: {
       snapshots: uniqueSnapshots(snapshots)
     });
   } catch (error: unknown) {
-    const failure = normalizeInspectionError(error, root);
+    const failure = normalizeInspectionError(error);
     return freezeRejected({
       state: 'rejected',
       code: failure.code,
@@ -319,12 +318,33 @@ export function inspectPerformanceGradle(input: {
   }
 }
 
-export function inspectStaticGradleFile(projectRoot: string, path: string): InspectedGradleFile {
-  return inspectGradleFile(resolve(projectRoot), resolve(path));
+export function inspectPerformanceBenchmarkBuild(
+  projectRoot: string,
+  directory: string
+): PerformanceBenchmarkBuildInspection | null {
+  const root = resolve(projectRoot);
+  const candidates = BUILD_FILES.map((name) => snapshotPerformancePath(root, join(directory, name)));
+  for (const candidate of candidates) {
+    if (candidate.exists && candidate.kind !== 'file') {
+      throw new PerformanceGradleError('UNSAFE_PATH_KIND', 'Expected a regular benchmark build file.');
+    }
+  }
+  const existing = candidates.filter(
+    (candidate): candidate is ExistingPerformancePathSnapshot => candidate.exists && candidate.kind === 'file'
+  );
+  if (existing.length !== 1) {
+    return null;
+  }
+  const parsed = inspectGradleFile(root, existing[0]!.path);
+  return freezeBenchmarkBuild({
+    ...publicGradleFile(parsed),
+    targetProjectPath: literalGradleProperty(parsed, 'android', 'targetProjectPath'),
+    hasOwnershipMarker: hasPerformanceOwnershipMarker(parsed.source)
+  });
 }
 
-export function literalGradleProperty(
-  file: InspectedGradleFile,
+function literalGradleProperty(
+  file: ParsedGradleFile,
   blockName: string,
   propertyName: string
 ): string | null {
@@ -336,18 +356,32 @@ export function literalGradleProperty(
   const body = lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex);
   const values: string[] = [];
   let depth = 0;
+  let statementStart = true;
   for (let index = 0; index < body.length; index += 1) {
     const token = body[index];
+    if (depth === 0 && (token?.kind === 'newline' || token?.value === ';')) {
+      statementStart = true;
+      continue;
+    }
     if (token?.value === '{') {
       depth += 1;
+      statementStart = false;
       continue;
     }
     if (token?.value === '}') {
       depth -= 1;
+      statementStart = false;
       continue;
     }
-    if (depth !== 0 || token?.kind !== 'identifier' || token.value !== propertyName) {
+    if (depth !== 0) {
       continue;
+    }
+    if (token?.kind !== 'identifier' || token.value !== propertyName) {
+      statementStart = false;
+      continue;
+    }
+    if (!statementStart) {
+      return null;
     }
     let valueIndex = index + 1;
     if (body[valueIndex]?.value === '=') {
@@ -362,6 +396,7 @@ export function literalGradleProperty(
       return null;
     }
     values.push(value.value);
+    statementStart = false;
   }
   return values.length === 1 ? values[0] ?? null : null;
 }
@@ -409,7 +444,7 @@ function requireRegularFile(
   return snapshot;
 }
 
-function inspectGradleFile(root: string, path: string): InspectedGradleFile {
+function inspectGradleFile(root: string, path: string): ParsedGradleFile {
   const read = readPerformancePathText(root, path);
   if (!read.snapshot.exists || read.text === null) {
     throw new PerformanceGradleError('MISSING_GRADLE_FILE', `Missing Gradle source file: ${path}`);
@@ -443,7 +478,7 @@ function inspectGradleFile(root: string, path: string): InspectedGradleFile {
   });
 }
 
-function parseStaticSettings(settings: InspectedGradleFile): SettingsLayout {
+function parseStaticSettings(settings: ParsedGradleFile): SettingsLayout {
   const lexed = lexGradle(settings.source);
   const pluginManagement = lexed.blocks.filter((block) => block.name === 'pluginManagement' && block.depth === 0);
   if (pluginManagement.length !== 1) {
@@ -467,7 +502,7 @@ function parseStaticSettings(settings: InspectedGradleFile): SettingsLayout {
 
 function resolveRootAgp(
   root: string,
-  rootBuild: InspectedGradleFile,
+  rootBuild: ParsedGradleFile,
   snapshots: PerformancePathSnapshot[]
 ): string | null {
   requireExactlyOneNamedBlock(rootBuild, 'plugins', 'root plugins');
@@ -725,12 +760,22 @@ function parseStaticIncludes(tokens: readonly GradleToken[]): string[] {
       index += 1;
       continue;
     }
-    if (depth !== 0 || token.kind !== 'identifier' || token.value !== 'include') {
+    if (token.kind !== 'identifier' || token.value !== 'include') {
       index += 1;
       continue;
     }
+    if (depth !== 0 || topLevelStatementStart(tokens, index) !== index) {
+      throw new PerformanceGradleError(
+        'SETTINGS_INCLUDE_UNSUPPORTED',
+        'Included modules must use direct top-level literal include statements.'
+      );
+    }
     const parsed = parseIncludeArguments(tokens, index + 1);
-    if (parsed === null) {
+    const terminator = parsed === null ? undefined : tokens[parsed.nextIndex];
+    if (
+      parsed === null ||
+      (terminator !== undefined && terminator.kind !== 'newline' && terminator.value !== ';')
+    ) {
       throw new PerformanceGradleError('SETTINGS_INCLUDE_UNSUPPORTED', 'All included modules must use literal static include declarations.');
     }
     for (const module of parsed.modules) {
@@ -784,65 +829,64 @@ function parseIncludeArguments(
 
 function parseStaticProjectDirectories(tokens: readonly GradleToken[]): ReadonlyMap<string, string> {
   const mappings = new Map<string, string>();
-  let index = 0;
   let depth = 0;
-  while (index < tokens.length) {
+  for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index]!;
     if (token.value === '{') {
       depth += 1;
-      index += 1;
       continue;
     }
     if (token.value === '}') {
       depth -= 1;
-      index += 1;
       continue;
     }
-    if (depth !== 0 || token.kind !== 'identifier' || token.value !== 'project') {
-      index += 1;
+    if (!isProjectDirReference(tokens, index)) {
       continue;
     }
-    const parsed = parseProjectDirectoryAssignment(tokens, index);
-    if (parsed === null) {
-      if (looksLikeProjectDirectoryAssignment(tokens, index)) {
-        throw new PerformanceGradleError(
-          'SETTINGS_PROJECT_DIR_UNSUPPORTED',
-          'projectDir mappings must use project(":module") and file("literal/path").'
-        );
-      }
-      index += 1;
-      continue;
+    if (depth !== 0) {
+      throw new PerformanceGradleError(
+        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+        'projectDir mappings must be direct top-level literal settings statements.'
+      );
+    }
+    const parsed = parseProjectDirectoryAssignment(tokens, topLevelStatementStart(tokens, index));
+    if (parsed === null || parsed.propertyIndex !== index) {
+      throw new PerformanceGradleError(
+        'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+        'projectDir mappings must use one whole literal project(":module").projectDir = file("literal/path") statement.'
+      );
     }
     const module = parseModulePath(parsed.module);
     if (mappings.has(module)) {
       throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', `Duplicate projectDir mapping: ${module}`);
     }
     mappings.set(module, parsed.path);
-    index = parsed.nextIndex;
   }
   return mappings;
 }
 
-function looksLikeProjectDirectoryAssignment(tokens: readonly GradleToken[], index: number): boolean {
-  if (tokens[index + 1]?.value !== '(') {
-    return false;
+function isProjectDirReference(tokens: readonly GradleToken[], index: number): boolean {
+  const token = tokens[index];
+  if (token?.kind === 'identifier') {
+    return token.value === 'projectDir' || token.value === 'setProjectDir';
   }
-  const close = matchingParen(tokens, index + 1);
-  if (close === null) {
-    return true;
+  return token?.kind === 'string' && token.value === 'projectDir' && (tokens[index - 1]?.value === '.' || tokens[index - 1]?.value === '[');
+}
+
+function topLevelStatementStart(tokens: readonly GradleToken[], index: number): number {
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const token = tokens[cursor];
+    if (token?.kind === 'newline' || token?.value === ';') {
+      return cursor + 1;
+    }
   }
-  return (
-    tokens[close + 1]?.value === '.' &&
-    tokens[close + 2]?.kind === 'identifier' &&
-    tokens[close + 2]?.value === 'projectDir' &&
-    tokens[close + 3]?.value === '='
-  );
+  return 0;
 }
 
 function parseProjectDirectoryAssignment(
   tokens: readonly GradleToken[],
   index: number
-): { readonly module: string; readonly path: string; readonly nextIndex: number } | null {
+): { readonly module: string; readonly path: string; readonly propertyIndex: number } | null {
   if (tokens[index + 1]?.value !== '(' || tokens[index + 2]?.kind !== 'string' || tokens[index + 2]?.interpolated || tokens[index + 3]?.value !== ')') {
     return null;
   }
@@ -850,6 +894,7 @@ function parseProjectDirectoryAssignment(
   if (tokens[cursor]?.value !== '.' || tokens[cursor + 1]?.kind !== 'identifier' || tokens[cursor + 1]?.value !== 'projectDir') {
     return null;
   }
+  const propertyIndex = cursor + 1;
   cursor += 2;
   if (tokens[cursor]?.value !== '=') {
     return null;
@@ -865,10 +910,17 @@ function parseProjectDirectoryAssignment(
   ) {
     throw new PerformanceGradleError('SETTINGS_PROJECT_DIR_UNSUPPORTED', 'projectDir must use file("literal/path").');
   }
+  const terminator = tokens[cursor + 4];
+  if (terminator !== undefined && terminator.kind !== 'newline' && terminator.value !== ';') {
+    throw new PerformanceGradleError(
+      'SETTINGS_PROJECT_DIR_UNSUPPORTED',
+      'projectDir mappings must end after one literal file("path") expression.'
+    );
+  }
   return {
     module: tokens[index + 2]!.value,
     path: tokens[cursor + 2]!.value,
-    nextIndex: cursor + 4
+    propertyIndex
   };
 }
 
@@ -914,7 +966,7 @@ function hasStaticGoogleRepository(tokens: readonly GradleToken[], block: Intern
   return hasGoogle;
 }
 
-function requireExactlyOneNamedBlock(file: InspectedGradleFile, name: string, label: string): void {
+function requireExactlyOneNamedBlock(file: ParsedGradleFile, name: string, label: string): void {
   const count = file.blocks.filter((block) => block.name === name && isTopLevelBlock(file.source, block)).length;
   if (count !== 1) {
     throw new PerformanceGradleError('AMBIGUOUS_STATIC_BLOCK', `Expected exactly one static ${label} block.`);
@@ -1202,12 +1254,17 @@ function lexGradle(source: string): LexedGradleSource {
     }
     if (character === '/' && source[index + 1] === '*') {
       index += 2;
-      let closed = false;
-      while (index < source.length) {
+      let commentDepth = 1;
+      while (index < source.length && commentDepth > 0) {
+        if (source[index] === '/' && source[index + 1] === '*') {
+          commentDepth += 1;
+          index += 2;
+          continue;
+        }
         if (source[index] === '*' && source[index + 1] === '/') {
           index += 2;
-          closed = true;
-          break;
+          commentDepth -= 1;
+          continue;
         }
         if (source[index] === '\r' || source[index] === '\n') {
           const end = source[index] === '\r' && source[index + 1] === '\n' ? index + 2 : index + 1;
@@ -1217,10 +1274,16 @@ function lexGradle(source: string): LexedGradleSource {
           index += 1;
         }
       }
-      if (!closed) {
+      if (commentDepth !== 0) {
         throw new PerformanceGradleError('GRADLE_SOURCE_INVALID', 'Unterminated Gradle block comment.');
       }
       continue;
+    }
+    if (character === '/') {
+      throw new PerformanceGradleError(
+        'AMBIGUOUS_GROOVY_SLASHY',
+        'Slash-delimited Groovy strings and regular expressions are unsupported by the strict static scanner.'
+      );
     }
     if (character === '"' || character === "'") {
       const string = lexString(source, index, character);
@@ -1358,6 +1421,98 @@ function hasLegacyApplyPlugin(tokens: readonly GradleToken[]): boolean {
   return false;
 }
 
+function hasPerformanceOwnershipMarker(source: string): boolean {
+  let present = false;
+  let collision = false;
+  let blockCommentDepth = 0;
+  let stringDelimiter: string | null = null;
+  let escaped = false;
+  let lineStart = 0;
+
+  while (lineStart <= source.length) {
+    let lineEnd = lineStart;
+    while (lineEnd < source.length && source[lineEnd] !== '\r' && source[lineEnd] !== '\n') {
+      lineEnd += 1;
+    }
+
+    if (source.slice(lineStart, lineEnd).trim() === `// ${PERFORMANCE_SETUP_MARKER}`) {
+      if (blockCommentDepth === 0 && stringDelimiter === null) {
+        present = true;
+      } else {
+        collision = true;
+      }
+    }
+
+    let cursor = lineStart;
+    while (cursor < lineEnd) {
+      const character = source[cursor]!;
+      if (blockCommentDepth > 0) {
+        if (character === '/' && source[cursor + 1] === '*') {
+          blockCommentDepth += 1;
+          cursor += 2;
+        } else if (character === '*' && source[cursor + 1] === '/') {
+          blockCommentDepth -= 1;
+          cursor += 2;
+        } else {
+          cursor += 1;
+        }
+        continue;
+      }
+
+      if (stringDelimiter !== null) {
+        if (stringDelimiter.length === 3 && source.slice(cursor, cursor + 3) === stringDelimiter) {
+          stringDelimiter = null;
+          escaped = false;
+          cursor += 3;
+          continue;
+        }
+        if (stringDelimiter.length === 1) {
+          if (escaped) {
+            escaped = false;
+          } else if (character === '\\') {
+            escaped = true;
+          } else if (character === stringDelimiter) {
+            stringDelimiter = null;
+          }
+        }
+        cursor += 1;
+        continue;
+      }
+
+      if (character === '/' && source[cursor + 1] === '/') {
+        break;
+      }
+      if (character === '/' && source[cursor + 1] === '*') {
+        blockCommentDepth = 1;
+        cursor += 2;
+        continue;
+      }
+      if (character === '"' || character === "'") {
+        const tripleDelimiter = character.repeat(3);
+        const triple = source.slice(cursor, cursor + 3) === tripleDelimiter;
+        stringDelimiter = triple ? tripleDelimiter : character;
+        escaped = false;
+        cursor += triple ? 3 : 1;
+        continue;
+      }
+      cursor += 1;
+    }
+
+    if (lineEnd === source.length) {
+      break;
+    }
+    lineStart = source[lineEnd] === '\r' && source[lineEnd + 1] === '\n' ? lineEnd + 2 : lineEnd + 1;
+  }
+
+  if (collision) {
+    throw new PerformanceGradleError(
+      'OWNERSHIP_MARKER_COLLISION',
+      'The performance ownership marker must be a standalone line comment outside strings and block comments.'
+    );
+  }
+  return present;
+}
+
 function matchingParen(tokens: readonly GradleToken[], openIndex: number): number | null {
   if (tokens[openIndex]?.value !== '(') {
     return null;
@@ -1403,109 +1558,303 @@ function assertContainedPath(root: string, candidate: string): string {
   return path;
 }
 
-function inspectPathWithoutFollowingLinks(root: string, path: string): BigIntStats | null {
-  let rootStats: BigIntStats;
-  try {
-    rootStats = lstatSync(root, { bigint: true });
-  } catch (error: unknown) {
-    throw new PerformanceGradleError('INVALID_PROJECT_ROOT', `Unable to inspect project root ${root}: ${errorMessage(error)}`);
-  }
-  if (rootStats.isSymbolicLink()) {
-    throw new PerformanceGradleError('SYMLINK_REJECTED', `Refusing project-root symlink: ${root}`);
-  }
-  if (!rootStats.isDirectory()) {
-    throw new PerformanceGradleError('INVALID_PROJECT_ROOT', `Expected project root directory: ${root}`);
-  }
-  if (path === root) {
-    return rootStats;
-  }
-  const relativePath = relative(root, path);
-  const parts = relativePath.split(sep).filter(Boolean);
-  let current = root;
-  for (let index = 0; index < parts.length; index += 1) {
-    current = join(current, parts[index]!);
-    let stats: BigIntStats;
-    try {
-      stats = lstatSync(current, { bigint: true });
-    } catch (error: unknown) {
-      if (nodeErrorCode(error) === 'ENOENT') {
-        return null;
-      }
-      throw new PerformanceGradleError('PROJECT_READ_FAILED', `Unable to inspect ${current}: ${errorMessage(error)}`);
-    }
-    if (stats.isSymbolicLink()) {
-      throw new PerformanceGradleError('SYMLINK_REJECTED', `Refusing symlinked project path: ${current}`);
-    }
-    if (index < parts.length - 1 && !stats.isDirectory()) {
-      throw new PerformanceGradleError('UNSAFE_PATH_KIND', `Expected directory path component: ${current}`);
-    }
-    if (index === parts.length - 1) {
-      return stats;
-    }
-  }
-  return null;
+interface SecureMissingPathRead {
+  readonly exists: false;
 }
 
-function readExistingRegularFile(path: string, initial: BigIntStats): { readonly buffer: Buffer; readonly stats: BigIntStats } {
-  if (initial.size > BigInt(MAX_TEXT_FILE_BYTES)) {
-    throw new PerformanceGradleError('FILE_TOO_LARGE', `Refusing source larger than ${MAX_TEXT_FILE_BYTES} bytes: ${path}`);
+interface SecureExistingPathRead {
+  readonly exists: true;
+  readonly kind: PerformancePathKind;
+  readonly dev: string;
+  readonly ino: string;
+  readonly mode: number;
+  readonly size: number;
+  readonly sha256: string | null;
+  readonly buffer: Buffer | null;
+}
+
+type SecurePathRead = SecureMissingPathRead | SecureExistingPathRead;
+
+/**
+ * Node's fs API does not expose openat(2). On POSIX, this isolated helper
+ * obtains a descriptor-anchored CWD for each directory only after lstat/fstat
+ * identity agreement, then opens the final regular file with O_NOFOLLOW. A
+ * parent-directory rename or symlink swap therefore fails before any file
+ * content is read. Windows is deliberately fail-closed below.
+ */
+const SECURE_PATH_READER_SOURCE = String.raw`
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+
+class ReaderError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
   }
-  let descriptor: number | undefined;
+}
+
+function fail(code, message) {
+  throw new ReaderError(code, message);
+}
+
+function sameIdentity(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function nodeMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function nodeCode(error) {
+  return error && typeof error === 'object' && typeof error.code === 'string' ? error.code : null;
+}
+
+function snapshot(stats, kind, buffer) {
+  if (stats.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+    fail('FILE_TOO_LARGE', 'Path size exceeds the JSON-safe range.');
+  }
+  return {
+    dev: String(stats.dev),
+    ino: String(stats.ino),
+    mode: Number(stats.mode),
+    size: Number(stats.size),
+    kind,
+    sha256: kind === 'file' ? crypto.createHash('sha256').update(buffer).digest('hex') : null
+  };
+}
+
+function checkedCurrentDirectory(expected) {
+  let descriptor;
   try {
-    let flags = constants.O_RDONLY;
-    if (typeof constants.O_NONBLOCK === 'number') {
-      flags |= constants.O_NONBLOCK;
+    descriptor = fs.openSync('.', fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    const actual = fs.fstatSync(descriptor, { bigint: true });
+    if (!actual.isDirectory() || !sameIdentity(expected, actual)) {
+      fail('STALE_PATH', 'Directory identity changed while descending.');
     }
-    if (typeof constants.O_NOFOLLOW === 'number') {
-      flags |= constants.O_NOFOLLOW;
-    }
-    descriptor = openSync(path, flags);
-    const descriptorStats = fstatSync(descriptor, { bigint: true });
-    if (!descriptorStats.isFile()) {
-      throw new PerformanceGradleError('UNSAFE_PATH_KIND', `Expected a regular file descriptor: ${path}`);
-    }
-    if (descriptorStats.dev !== initial.dev || descriptorStats.ino !== initial.ino) {
-      throw new PerformanceGradleError('STALE_PATH', `File identity changed while opening: ${path}`);
-    }
-    if (descriptorStats.size > BigInt(MAX_TEXT_FILE_BYTES)) {
-      throw new PerformanceGradleError('FILE_TOO_LARGE', `Refusing source larger than ${MAX_TEXT_FILE_BYTES} bytes: ${path}`);
-    }
-    const buffer = readFileSync(descriptor);
-    const finalStats = fstatSync(descriptor, { bigint: true });
-    if (finalStats.dev !== descriptorStats.dev || finalStats.ino !== descriptorStats.ino || finalStats.size !== descriptorStats.size) {
-      throw new PerformanceGradleError('STALE_PATH', `File changed during inspection: ${path}`);
-    }
-    return { buffer, stats: finalStats };
-  } catch (error: unknown) {
-    if (error instanceof PerformanceGradleError) {
-      throw error;
-    }
-    throw new PerformanceGradleError('PROJECT_READ_FAILED', `Unable to read ${path}: ${errorMessage(error)}`);
+    return actual;
   } finally {
     if (descriptor !== undefined) {
-      closeSync(descriptor);
+      fs.closeSync(descriptor);
     }
   }
 }
 
-function snapshotFromStats(
-  path: string,
-  stats: BigIntStats,
-  kind: PerformancePathKind,
-  hash: string | null
-): ExistingPerformancePathSnapshot {
-  if (stats.size > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new PerformanceGradleError('FILE_TOO_LARGE', `Path size exceeds JSON-safe range: ${path}`);
+function inspect() {
+  const root = process.argv[1];
+  const parts = JSON.parse(process.argv[2]);
+  const includeText = process.argv[3] === 'text';
+  const maxBytes = Number(process.argv[4]);
+  if (!Array.isArray(parts) || parts.some((part) => typeof part !== 'string' || part.length === 0 || part === '.' || part === '..' || part.includes('/'))) {
+    fail('PATH_OUTSIDE_PROJECT_ROOT', 'Invalid project-relative path components.');
   }
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || typeof fs.constants.O_NOFOLLOW !== 'number' || typeof fs.constants.O_DIRECTORY !== 'number') {
+    fail('SECURE_TRAVERSAL_UNAVAILABLE', 'The runtime lacks the no-follow directory traversal primitives required for inspection.');
+  }
+
+  let rootStats;
+  try {
+    rootStats = fs.lstatSync(root, { bigint: true });
+  } catch (error) {
+    fail('INVALID_PROJECT_ROOT', 'Unable to inspect project root: ' + nodeMessage(error));
+  }
+  if (rootStats.isSymbolicLink()) {
+    fail('SYMLINK_REJECTED', 'Refusing project-root symlink.');
+  }
+  if (!rootStats.isDirectory()) {
+    fail('INVALID_PROJECT_ROOT', 'Expected a project root directory.');
+  }
+
+  try {
+    process.chdir(root);
+  } catch (error) {
+    fail('INVALID_PROJECT_ROOT', 'Unable to enter project root: ' + nodeMessage(error));
+  }
+  checkedCurrentDirectory(rootStats);
+  if (parts.length === 0) {
+    return { ok: true, exists: true, snapshot: snapshot(rootStats, 'directory', null) };
+  }
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    let initial;
+    try {
+      initial = fs.lstatSync(part, { bigint: true });
+    } catch (error) {
+      if (nodeCode(error) === 'ENOENT') {
+        return { ok: true, exists: false };
+      }
+      fail('PROJECT_READ_FAILED', 'Unable to inspect project path: ' + nodeMessage(error));
+    }
+    if (initial.isSymbolicLink()) {
+      fail('SYMLINK_REJECTED', 'Refusing symlinked project path.');
+    }
+    const isLast = index === parts.length - 1;
+    if (!isLast) {
+      if (!initial.isDirectory()) {
+        fail('UNSAFE_PATH_KIND', 'Expected a directory path component.');
+      }
+      try {
+        process.chdir(part);
+      } catch (error) {
+        fail('PROJECT_READ_FAILED', 'Unable to enter project path component: ' + nodeMessage(error));
+      }
+      checkedCurrentDirectory(initial);
+      continue;
+    }
+
+    if (initial.isDirectory()) {
+      try {
+        process.chdir(part);
+      } catch (error) {
+        fail('PROJECT_READ_FAILED', 'Unable to enter project directory: ' + nodeMessage(error));
+      }
+      const actual = checkedCurrentDirectory(initial);
+      return { ok: true, exists: true, snapshot: snapshot(actual, 'directory', null) };
+    }
+    if (!initial.isFile()) {
+      fail('UNSAFE_PATH_KIND', 'Expected a regular file or directory.');
+    }
+    if (initial.size > BigInt(maxBytes)) {
+      fail('FILE_TOO_LARGE', 'Refusing source larger than the configured limit.');
+    }
+    let descriptor;
+    try {
+      descriptor = fs.openSync(part, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      const opened = fs.fstatSync(descriptor, { bigint: true });
+      if (!opened.isFile() || !sameIdentity(initial, opened)) {
+        fail('STALE_PATH', 'File identity changed while opening.');
+      }
+      if (opened.size > BigInt(maxBytes)) {
+        fail('FILE_TOO_LARGE', 'Refusing source larger than the configured limit.');
+      }
+      const buffer = fs.readFileSync(descriptor);
+      const finalStats = fs.fstatSync(descriptor, { bigint: true });
+      if (!sameIdentity(opened, finalStats) || finalStats.size !== opened.size) {
+        fail('STALE_PATH', 'File changed during inspection.');
+      }
+      return {
+        ok: true,
+        exists: true,
+        snapshot: snapshot(finalStats, 'file', buffer),
+        bufferBase64: includeText ? buffer.toString('base64') : null
+      };
+    } finally {
+      if (descriptor !== undefined) {
+        fs.closeSync(descriptor);
+      }
+    }
+  }
+  fail('PROJECT_READ_FAILED', 'Secure traversal did not reach a path result.');
+}
+
+try {
+  process.stdout.write(JSON.stringify(inspect()));
+} catch (error) {
+  const code = error instanceof ReaderError ? error.code : 'PROJECT_READ_FAILED';
+  process.stdout.write(JSON.stringify({ ok: false, code, message: nodeMessage(error) }));
+}
+`;
+
+function securelyReadPerformancePath(root: string, path: string, includeText: boolean): SecurePathRead {
+  if (process.platform === 'win32') {
+    throw new PerformanceGradleError(
+      'SECURE_TRAVERSAL_UNAVAILABLE',
+      'Secure descriptor-anchored project traversal is unavailable on this platform; inspection fails closed.'
+    );
+  }
+  const relativePath = relative(root, path);
+  const parts = relativePath.length === 0 ? [] : relativePath.split(sep).filter(Boolean);
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--input-type=commonjs',
+      '--eval',
+      SECURE_PATH_READER_SOURCE,
+      root,
+      JSON.stringify(parts),
+      includeText ? 'text' : 'snapshot',
+      String(MAX_TEXT_FILE_BYTES)
+    ],
+    {
+      encoding: 'utf8',
+      maxBuffer: Math.ceil(MAX_TEXT_FILE_BYTES * 4 / 3) + 64 * 1024
+    }
+  );
+  if (child.error !== undefined || child.status !== 0) {
+    throw new PerformanceGradleError(
+      'SECURE_TRAVERSAL_UNAVAILABLE',
+      `Unable to start secure project traversal: ${child.error === undefined ? child.stderr : errorMessage(child.error)}`
+    );
+  }
+  const output = child.stdout;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output) as unknown;
+  } catch {
+    throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal returned an invalid response.');
+  }
+  return parseSecurePathRead(parsed, includeText);
+}
+
+function parseSecurePathRead(value: unknown, includeText: boolean): SecurePathRead {
+  if (!isRecord(value) || value.ok !== true && value.ok !== false) {
+    throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal returned an invalid result.');
+  }
+  if (value.ok === false) {
+    const code = typeof value.code === 'string' && /^[A-Z_]+$/.test(value.code) ? value.code : 'PROJECT_READ_FAILED';
+    const message = typeof value.message === 'string' ? value.message : 'Secure project traversal rejected the path.';
+    throw new PerformanceGradleError(code, message);
+  }
+  if (value.exists === false) {
+    return Object.freeze({ exists: false });
+  }
+  if (value.exists !== true || !isRecord(value.snapshot)) {
+    throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal returned an invalid path snapshot.');
+  }
+  const snapshot = value.snapshot;
+  const kind = snapshot.kind === 'file' || snapshot.kind === 'directory' ? snapshot.kind : null;
+  if (
+    kind === null ||
+    typeof snapshot.dev !== 'string' || !/^[0-9]+$/.test(snapshot.dev) ||
+    typeof snapshot.ino !== 'string' || !/^[0-9]+$/.test(snapshot.ino) ||
+    typeof snapshot.mode !== 'number' || !Number.isSafeInteger(snapshot.mode) || snapshot.mode < 0 ||
+    typeof snapshot.size !== 'number' || !Number.isSafeInteger(snapshot.size) || snapshot.size < 0 ||
+    !(snapshot.sha256 === null || typeof snapshot.sha256 === 'string' && /^[a-f0-9]{64}$/.test(snapshot.sha256))
+  ) {
+    throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal returned malformed snapshot data.');
+  }
+  let buffer: Buffer | null = null;
+  if (includeText) {
+    if (kind !== 'file' || typeof value.bufferBase64 !== 'string') {
+      throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal omitted file content.');
+    }
+    buffer = Buffer.from(value.bufferBase64, 'base64');
+    if (buffer.byteLength !== snapshot.size) {
+      throw new PerformanceGradleError('SECURE_TRAVERSAL_UNAVAILABLE', 'Secure project traversal returned inconsistent file content.');
+    }
+  }
+  return Object.freeze({
+    exists: true,
+    kind,
+    dev: snapshot.dev,
+    ino: snapshot.ino,
+    mode: snapshot.mode,
+    size: snapshot.size,
+    sha256: snapshot.sha256,
+    buffer
+  });
+}
+
+function snapshotFromSecureRead(path: string, read: SecureExistingPathRead): ExistingPerformancePathSnapshot {
   return {
     path,
     exists: true,
-    kind,
-    dev: stats.dev.toString(),
-    ino: stats.ino.toString(),
-    mode: Number(stats.mode),
-    size: Number(stats.size),
-    sha256: hash
+    kind: read.kind,
+    dev: read.dev,
+    ino: read.ino,
+    mode: read.mode,
+    size: read.size,
+    sha256: read.sha256
   };
 }
 
@@ -1523,7 +1872,7 @@ function freezeSnapshot(snapshot: PerformancePathSnapshot): PerformancePathSnaps
   return Object.freeze({ ...snapshot });
 }
 
-function freezeGradleFile(file: InspectedGradleFile): InspectedGradleFile {
+function freezeGradleFile(file: ParsedGradleFile): ParsedGradleFile {
   return Object.freeze({
     ...file,
     blocks: freezeArray(file.blocks),
@@ -1532,9 +1881,27 @@ function freezeGradleFile(file: InspectedGradleFile): InspectedGradleFile {
   });
 }
 
+function publicGradleFile(file: ParsedGradleFile): InspectedGradleFile {
+  return Object.freeze({
+    snapshot: file.snapshot,
+    dsl: file.dsl,
+    plugins: freezeArray(file.plugins),
+    dependencies: freezeArray(file.dependencies)
+  });
+}
+
+function freezeBenchmarkBuild(value: PerformanceBenchmarkBuildInspection): PerformanceBenchmarkBuildInspection {
+  return Object.freeze({
+    ...value,
+    plugins: freezeArray(value.plugins),
+    dependencies: freezeArray(value.dependencies)
+  });
+}
+
 function freezeAccepted(value: AcceptedPerformanceGradleInspection): AcceptedPerformanceGradleInspection {
   return Object.freeze({
     ...value,
+    ownershipMarkers: Object.freeze({ ...value.ownershipMarkers }),
     includedModules: freezeArray(value.includedModules),
     moduleDirectories: freezeArray(value.moduleDirectories),
     snapshots: freezeArray(value.snapshots)
@@ -1557,10 +1924,6 @@ function uniqueSnapshots(snapshots: readonly PerformancePathSnapshot[]): readonl
   return freezeArray([...byPath.values()].sort((left, right) => compareStrings(left.path, right.path)));
 }
 
-function sha256(value: Buffer): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
 function isInside(root: string, candidate: string): boolean {
   return isInsideOrSame(root, candidate) && candidate !== root;
 }
@@ -1570,21 +1933,17 @@ function isInsideOrSame(root: string, candidate: string): boolean {
   return relativePath === '' || (!relativePath.startsWith(`..${sep}`) && relativePath !== '..' && !isAbsolute(relativePath));
 }
 
-function nodeErrorCode(error: unknown): string | null {
-  return typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
-    ? error.code
-    : null;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function normalizeInspectionError(error: unknown, root: string): PerformanceGradleError {
-  if (error instanceof PerformanceGradleError) {
-    return error;
-  }
-  return new PerformanceGradleError('PROJECT_INSPECTION_FAILED', `Unable to inspect ${basename(root)}: ${errorMessage(error)}`);
+function normalizeInspectionError(error: unknown): PerformanceGradleError {
+  const code = error instanceof PerformanceGradleError ? error.code : 'PROJECT_INSPECTION_FAILED';
+  return new PerformanceGradleError(code, `Strict Gradle inspection rejected the project (${code}).`);
 }
 
 function compareStrings(left: string, right: string): number {
