@@ -6,6 +6,7 @@ import { baselineKeyId } from '../src/performance/config.js';
 import {
   collectDeviceSnapshot,
   parseRefreshRateHz,
+  parseThermalState,
   qualifyDevice,
   qualifyDeviceSnapshot,
   type DeviceQualificationDependencies,
@@ -141,6 +142,13 @@ describe('performance device qualification', () => {
         'mDisplayInfo=DisplayInfo{"Built-in Screen", displayId 0, supportedModes [{id=1, width=1080, height=2400, fps=60.0}, {id=2, width=1080, height=2400, fps=120.0}]}'
       )
     ).toBeNull();
+  });
+
+  it.each([
+    ['numeric', 'mStatus=1', 'LIGHT'],
+    ['textual', 'mStatus=CRITICAL', 'CRITICAL']
+  ] as const)('parses supported %s thermal status values', (_kind, output, expected) => {
+    expect(parseThermalState(output)).toBe(expected);
   });
 
   it('requires an explicit device ID before any discovery or command can select a device', async () => {
@@ -323,6 +331,26 @@ describe('performance device qualification', () => {
     const responses = defaultResponses();
     responses[3] = command(
       'Temperature{mValue=35.0, mType=0, mName=CPU, mStatus=0}\nTemperature{mValue=37.0, mType=0, mName=GPU, mStatus=7}\n'
+    );
+    const test = fixture({ responses });
+
+    const result = await qualifyDevice({ deviceId: DEVICE_ID, policy: policy() }, test.dependencies);
+
+    expect(result).toMatchObject({
+      status: 'failed',
+      failureKind: 'parse',
+      failure: {
+        ok: false,
+        classification: 'COMMAND_FAILED',
+        stderrTail: expect.stringContaining('Unable to parse device thermal state')
+      }
+    });
+  });
+
+  it('fails qualification when a thermal dump mixes known and unknown textual statuses', async () => {
+    const responses = defaultResponses();
+    responses[3] = command(
+      'Temperature{mValue=35.0, mType=0, mName=CPU, mStatus=0}\nTemperature{mValue=37.0, mType=0, mName=GPU, mStatus=UNKNOWN}\n'
     );
     const test = fixture({ responses });
 

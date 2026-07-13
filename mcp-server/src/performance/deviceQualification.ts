@@ -549,8 +549,12 @@ export function parseThermalState(stdout: string): DeviceThermalState | null {
     }
     states.push(state);
   }
-  for (const match of stdout.matchAll(/(?:mStatus|thermal\s+status)\s*[:=]\s*(NONE|LIGHT|MODERATE|SEVERE|CRITICAL|EMERGENCY|SHUTDOWN)/gi)) {
-    states.push(match[1]!.toUpperCase() as DeviceThermalState);
+  for (const match of stdout.matchAll(/(?:mStatus|thermal\s+status)\s*[:=]\s*([A-Za-z]+)/gi)) {
+    const state = thermalStateFromName(match[1]!);
+    if (!state) {
+      return null;
+    }
+    states.push(state);
   }
 
   if (states.length === 0) {
@@ -712,6 +716,27 @@ function thermalStateFromRank(rank: number): DeviceThermalState | null {
     case 5:
       return 'EMERGENCY';
     case 6:
+      return 'SHUTDOWN';
+    default:
+      return null;
+  }
+}
+
+function thermalStateFromName(name: string): DeviceThermalState | null {
+  switch (name.toUpperCase()) {
+    case 'NONE':
+      return 'NONE';
+    case 'LIGHT':
+      return 'LIGHT';
+    case 'MODERATE':
+      return 'MODERATE';
+    case 'SEVERE':
+      return 'SEVERE';
+    case 'CRITICAL':
+      return 'CRITICAL';
+    case 'EMERGENCY':
+      return 'EMERGENCY';
+    case 'SHUTDOWN':
       return 'SHUTDOWN';
     default:
       return null;
