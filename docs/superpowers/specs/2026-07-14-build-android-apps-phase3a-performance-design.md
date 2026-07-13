@@ -1,6 +1,6 @@
 # Build Android Apps Phase 3A Performance Measurement Design
 
-Status: Approved in interactive design; pending written-spec review
+Status: Approved for implementation
 Date: 2026-07-14
 
 ## Goal
