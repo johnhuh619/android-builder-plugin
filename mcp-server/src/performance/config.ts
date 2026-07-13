@@ -533,6 +533,18 @@ function inspectConfigurationInput(input: unknown): string | null {
         return `Configuration exceeds the ${MAX_CONFIG_INPUT_NODES}-node structural safety limit.`;
       }
 
+      if (Array.isArray(value)) {
+        if (value.length > MAX_CONFIG_INPUT_NODES) {
+          return `Configuration exceeds the ${MAX_CONFIG_INPUT_NODES}-node structural safety limit.`;
+        }
+
+        for (let index = 0; index < value.length; index += 1) {
+          if (!Object.prototype.hasOwnProperty.call(value, index)) {
+            return 'Configuration must not contain sparse arrays.';
+          }
+        }
+      }
+
       for (const key of Object.keys(value)) {
         inspectedEntryCount += 1;
         if (inspectedEntryCount > MAX_CONFIG_INPUT_NODES) {

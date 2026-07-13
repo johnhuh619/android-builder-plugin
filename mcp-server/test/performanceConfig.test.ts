@@ -245,6 +245,23 @@ describe('performance configuration', () => {
     }
   });
 
+  it('stops a sparse oversized array before Zod traverses its holes', () => {
+    const config = validConfig();
+    config.scenarios = new Array(50_001);
+
+    const result = parsePerformanceConfig(config);
+
+    expect(result).toMatchObject({
+      ok: false,
+      classification: 'PERFORMANCE_CONFIG_INVALID',
+      nextActions: expect.arrayContaining([expect.any(String)])
+    });
+    if (!result.ok) {
+      expect(result.stderrTail).toContain('structural safety limit');
+      expect(result.stderrTail).not.toContain('Too big');
+    }
+  });
+
   it.each([
     ['a non-physical device policy', { requirePhysicalDevice: false }],
     ['a battery floor below 80 percent', { minBatteryPercent: 79 }],
