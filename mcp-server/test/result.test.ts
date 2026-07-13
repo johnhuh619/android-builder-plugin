@@ -21,6 +21,22 @@ describe('result helpers', () => {
     );
   });
 
+  it.each([
+    ['PERFORMANCE_CONFIG_INVALID', 'Repair the versioned performance configuration before retrying.'],
+    ['PERFORMANCE_PROJECT_UNSUPPORTED', 'Use a supported static Gradle project layout or inspect the project manually.'],
+    ['PERFORMANCE_SETUP_CONFLICT', 'Resolve the user-owned setup conflict before requesting another setup plan.'],
+    ['PERFORMANCE_CONFIRMATION_EXPIRED', 'Request and confirm a new performance setup plan.'],
+    ['PERFETTO_CAPTURE_FAILED', 'Inspect the retained Perfetto command output and retry the bounded capture.']
+  ] as const)('preserves %s failures with an actionable next step', (classification, nextAction) => {
+    const result = fail(classification, 'performance command', null, '', 'failure detail', [nextAction]);
+
+    expect(result).toMatchObject({
+      ok: false,
+      classification,
+      nextActions: [nextAction]
+    });
+  });
+
   it('masks secrets in failed command strings', () => {
     const result = fail(
       'COMMAND_FAILED',
