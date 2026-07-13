@@ -184,13 +184,14 @@ function compareMetric(
   }
 
   const relativeChange = (measurement - baseline) / baseline;
+  const maximumAllowedMeasurement = baseline * (1 + threshold.maxRelativeRegression);
   return {
     name,
     measurement,
     baseline,
     threshold: threshold.maxRelativeRegression,
     relativeChange,
-    status: relativeChange > threshold.maxRelativeRegression ? 'regressed' : 'passed'
+    status: measurement > maximumAllowedMeasurement ? 'regressed' : 'passed'
   };
 }
 

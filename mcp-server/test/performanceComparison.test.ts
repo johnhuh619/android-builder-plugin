@@ -69,6 +69,19 @@ describe('performance comparison', () => {
     ]);
   });
 
+  it('treats decimal logical equality at the threshold as passed despite relative-delta rounding', () => {
+    const result = compareMeasurements({
+      baselineKey: key,
+      baselines: { [baselineKeyId(key)]: baseline({ metrics: { startupMs: 1 } }) },
+      measurements: { startupMs: 1.1 },
+      thresholds
+    });
+
+    expect(result.metrics[0]!.relativeChange).toBeGreaterThan(0.1);
+    expect(result.status).toBe('passed');
+    expect(result.metrics[0]!.status).toBe('passed');
+  });
+
   it('marks unstable evidence inconclusive instead of claiming a pass', () => {
     const result = compareMeasurements({
       ...comparableInput(90),

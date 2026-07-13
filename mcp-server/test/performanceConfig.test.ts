@@ -125,6 +125,24 @@ describe('performance configuration', () => {
     });
   });
 
+  it('rejects an oversized configuration before reading or parsing its contents', () => {
+    const projectRoot = temporaryDirectory();
+    const configPath = join(projectRoot, '.android-performance', 'config.json');
+    mkdirSync(join(projectRoot, '.android-performance'));
+    writeFileSync(configPath, Buffer.alloc(8 * 1024 * 1024 + 1, 0x20));
+
+    const result = loadPerformanceConfig(projectRoot);
+
+    expect(result).toMatchObject({
+      ok: false,
+      classification: 'PERFORMANCE_CONFIG_INVALID',
+      nextActions: expect.arrayContaining([expect.any(String)])
+    });
+    if (!result.ok) {
+      expect(result.stderrTail).toContain('exceeds the 8 MiB file size limit');
+    }
+  });
+
   it('rejects an unsupported schema version', () => {
     const config = validConfig();
     config.schemaVersion = 2;
@@ -204,6 +222,27 @@ describe('performance configuration', () => {
     }
 
     expect(() => expectInvalid({ ...validConfig(), unexpected: nested })).not.toThrow();
+  });
+
+  it('rejects direct parser input whose configuration fields come from a prototype', () => {
+    const inheritedConfig: object = Object.create(validConfig());
+
+    expectInvalid(inheritedConfig);
+  });
+
+  it('stops a flat oversized input before Zod creates an unbounded unknown-key report', () => {
+    const config: Record<string, unknown> = { ...validConfig() };
+    for (let index = 0; index <= 50_000; index += 1) {
+      config[`unexpected${index}`] = index;
+    }
+
+    const result = parsePerformanceConfig(config);
+
+    expect(result).toMatchObject({ ok: false, classification: 'PERFORMANCE_CONFIG_INVALID' });
+    if (!result.ok) {
+      expect(result.stderrTail).toContain('structural safety limit');
+      expect(result.stderrTail).not.toContain('Unrecognized key');
+    }
   });
 
   it.each([

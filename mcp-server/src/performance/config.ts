@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
@@ -28,6 +28,7 @@ const MAX_METRIC_VALUE = 1_000_000_000;
 const MAX_BASELINE_SUMMARIES = 256;
 const MAX_TRACE_CATEGORIES = 32;
 const MAX_CONFIG_INPUT_NODES = 50_000;
+const MAX_CONFIG_FILE_BYTES = 8 * 1024 * 1024;
 const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const nonBlankString = z.string().trim().min(1);
@@ -297,15 +298,30 @@ export function parsePerformanceConfig(input: unknown): ParsePerformanceConfigRe
 
 export function loadPerformanceConfig(projectRoot: string): LoadPerformanceConfigResult {
   const path = join(projectRoot, PERFORMANCE_CONFIG_RELATIVE_PATH);
-  let contents: string;
+  let fileSize: number;
 
   try {
-    contents = readFileSync(path, 'utf8');
+    fileSize = statSync(path).size;
   } catch (error: unknown) {
     if (nodeErrorCode(error) === 'ENOENT') {
       return ok({ path, config: null });
     }
 
+    return invalidConfigurationFailure(`Unable to inspect ${path}: ${errorMessage(error)}`, `inspect ${path}`);
+  }
+
+  if (fileSize > MAX_CONFIG_FILE_BYTES) {
+    return invalidConfigurationFailure(
+      `Performance configuration at ${path} exceeds the 8 MiB file size limit.`,
+      `inspect ${path}`
+    );
+  }
+
+  let contents: string;
+
+  try {
+    contents = readFileSync(path, 'utf8');
+  } catch (error: unknown) {
     return invalidConfigurationFailure(`Unable to read ${path}: ${errorMessage(error)}`, `read ${path}`);
   }
 
@@ -494,7 +510,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function inspectConfigurationInput(input: unknown): string | null {
   const pending: unknown[] = [input];
   const visited = new WeakSet<object>();
-  let nodeCount = 0;
+  let inspectedEntryCount = 0;
 
   try {
     while (pending.length > 0) {
@@ -503,17 +519,26 @@ function inspectConfigurationInput(input: unknown): string | null {
         continue;
       }
 
+      if (!isPlainJsonContainer(value)) {
+        return 'Configuration must contain only plain JSON objects and arrays.';
+      }
+
       if (visited.has(value)) {
         return 'Configuration must be acyclic JSON data.';
       }
       visited.add(value);
 
-      nodeCount += 1;
-      if (nodeCount > MAX_CONFIG_INPUT_NODES) {
+      inspectedEntryCount += 1;
+      if (inspectedEntryCount > MAX_CONFIG_INPUT_NODES) {
         return `Configuration exceeds the ${MAX_CONFIG_INPUT_NODES}-node structural safety limit.`;
       }
 
       for (const key of Object.keys(value)) {
+        inspectedEntryCount += 1;
+        if (inspectedEntryCount > MAX_CONFIG_INPUT_NODES) {
+          return `Configuration exceeds the ${MAX_CONFIG_INPUT_NODES}-node structural safety limit.`;
+        }
+
         if (RESERVED_OBJECT_KEYS.has(key)) {
           return 'Configuration must not contain reserved object property names.';
         }
@@ -530,6 +555,12 @@ function inspectConfigurationInput(input: unknown): string | null {
   } catch {
     return 'Configuration must be inspectable as plain JSON data.';
   }
+}
+
+function isPlainJsonContainer(value: object): boolean {
+  return Array.isArray(value)
+    ? Object.getPrototypeOf(value) === Array.prototype
+    : Object.getPrototypeOf(value) === Object.prototype;
 }
 
 function formatZodIssues(error: z.ZodError): string {
