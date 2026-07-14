@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from '../shared/command.js';
 
@@ -8,6 +10,27 @@ export interface AdbDevice {
   details: Record<string, string>;
 }
 
+/**
+ * Default SDK roots to probe when neither ANDROID_HOME nor ANDROID_SDK_ROOT is set.
+ * The MCP server is often launched without the user's shell profile, so those env
+ * vars can be absent even when the SDK is installed at the platform default path.
+ */
+function defaultSdkRoots(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const home = env.HOME ?? env.USERPROFILE ?? homedir();
+  const roots: string[] = [];
+  if (!home) return roots;
+  if (platform === 'darwin') {
+    roots.push(join(home, 'Library', 'Android', 'sdk'));
+  } else if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA;
+    if (localAppData) roots.push(join(localAppData, 'Android', 'Sdk'));
+    roots.push(join(home, 'AppData', 'Local', 'Android', 'Sdk'));
+  } else {
+    roots.push(join(home, 'Android', 'Sdk'));
+  }
+  return roots;
+}
+
 export function resolveAdbExecutable(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform
@@ -15,7 +38,23 @@ export function resolveAdbExecutable(
   const executable = platform === 'win32' ? 'adb.exe' : 'adb';
   const sdkRoot = env.ANDROID_HOME ?? env.ANDROID_SDK_ROOT;
 
-  return sdkRoot ? join(sdkRoot, 'platform-tools', executable) : executable;
+  // Prefer an explicit SDK root from the environment.
+  if (sdkRoot) {
+    return join(sdkRoot, 'platform-tools', executable);
+  }
+
+  // Env vars absent: probe the platform default SDK locations and use the first
+  // one that actually contains adb. This keeps the tool working when the server
+  // process does not inherit ANDROID_HOME/ANDROID_SDK_ROOT.
+  for (const root of defaultSdkRoots(env, platform)) {
+    const candidate = join(root, 'platform-tools', executable);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  // Last resort: rely on PATH (works when platform-tools is on PATH).
+  return executable;
 }
 
 export function getAdbCommandEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

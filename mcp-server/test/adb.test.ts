@@ -1,5 +1,7 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { getAdbCommandEnv, parseAdbDevices, resolveAdbExecutable } from '../src/android/adb.js';
 import {
   buildDeviceInfoArgs,
@@ -62,6 +64,55 @@ describe('adb helpers', () => {
         }
       }
     ]);
+  });
+
+  describe('resolveAdbExecutable without ANDROID_HOME/ANDROID_SDK_ROOT', () => {
+    const tempDirs: string[] = [];
+    const makeHome = () => {
+      const dir = mkdtempSync(join(tmpdir(), 'adb-home-'));
+      tempDirs.push(dir);
+      return dir;
+    };
+
+    afterEach(() => {
+      while (tempDirs.length > 0) {
+        rmSync(tempDirs.pop()!, { recursive: true, force: true });
+      }
+    });
+
+    it('falls back to the default macOS SDK location when the env vars are absent', () => {
+      const home = makeHome();
+      const adbPath = join(home, 'Library', 'Android', 'sdk', 'platform-tools', 'adb');
+      mkdirSync(join(home, 'Library', 'Android', 'sdk', 'platform-tools'), { recursive: true });
+      writeFileSync(adbPath, '');
+
+      expect(resolveAdbExecutable({ HOME: home }, 'darwin')).toBe(adbPath);
+    });
+
+    it('falls back to the default Linux SDK location when the env vars are absent', () => {
+      const home = makeHome();
+      const adbPath = join(home, 'Android', 'Sdk', 'platform-tools', 'adb');
+      mkdirSync(join(home, 'Android', 'Sdk', 'platform-tools'), { recursive: true });
+      writeFileSync(adbPath, '');
+
+      expect(resolveAdbExecutable({ HOME: home }, 'linux')).toBe(adbPath);
+    });
+
+    it('resolves adb.exe under LOCALAPPDATA on Windows when the env vars are absent', () => {
+      const home = makeHome();
+      const localAppData = join(home, 'AppData', 'Local');
+      const adbPath = join(localAppData, 'Android', 'Sdk', 'platform-tools', 'adb.exe');
+      mkdirSync(join(localAppData, 'Android', 'Sdk', 'platform-tools'), { recursive: true });
+      writeFileSync(adbPath, '');
+
+      expect(resolveAdbExecutable({ USERPROFILE: home, LOCALAPPDATA: localAppData }, 'win32')).toBe(adbPath);
+    });
+
+    it('returns the bare executable name when no SDK is found (relies on PATH)', () => {
+      const home = makeHome();
+      expect(resolveAdbExecutable({ HOME: home }, 'darwin')).toBe('adb');
+      expect(resolveAdbExecutable({ HOME: home }, 'win32')).toBe('adb.exe');
+    });
   });
 
   it('merges adb command env with process env before resolving executable', () => {
