@@ -66,7 +66,7 @@ function configuration(): unknown {
     schemaVersion: 1,
     target: { module: ':app', variant: 'release', applicationId: 'com.example.fixture' },
     devicePolicy: { requirePhysicalDevice: true, minBatteryPercent: 80, allowChargingBelowMinimum: true, requireUnlocked: true, maximumThermalState: 'LIGHT', display: { widthPx: 1080, heightPx: 2400 } },
-    scenarios: [{ id: 'cold-start', kind: 'startup', actions: [{ type: 'launch', mode: 'cold', timeoutMs: 30_000 }] }],
+    scenarios: [{ id: 'cold-start', kind: 'startup', actions: [{ type: 'launch', mode: 'cold' }] }],
     thresholds: { startupMs: { maxRelativeRegression: 0.1 } },
     baselines: {}
   };

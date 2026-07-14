@@ -20,6 +20,7 @@ Existing runtime skills remain available:
 
 - [Android debugger agent](skills/android-debugger-agent/SKILL.md) for build, install, launch, logcat, screenshots, hierarchy, and repeatable input.
 - [Android emulator browser](skills/android-emulator-browser/SKILL.md) for a managed browser-visible mirror while retaining durable screenshot and hierarchy artifacts.
+- [Android performance audit](skills/android-performance-audit/SKILL.md) for conservative physical-device Macrobenchmark, Baseline Profile, and bounded Perfetto evidence.
 
 The performance-audit, memory-leak, and release-build skills remain compatible focused guides outside the Lean Porting Core acceptance gate.
 
@@ -64,6 +65,37 @@ Phase 2 added validated session defaults, managed AVD lifecycle, browser-visible
 
 The earlier Phase 2 expansion plans remain historical compatibility records. Lean Porting Core keeps the completed foundation and focuses current delivery on native Compose scaffolding, reviewed vertical slices, and existing runtime evidence primitives.
 
+## Phase 3A Performance
+
+Phase 3A adds six explicit MCP tools: `inspect_performance_project`,
+`plan_performance_setup`, `apply_performance_setup`,
+`run_performance_session`, `capture_perfetto_trace`, and
+`update_performance_baseline`. They do not inherit project, device, or output
+defaults. Every runtime request supplies an explicit `cwd`, and device/output
+operations supply an explicit physical `deviceId` and absolute external
+`outputDir`.
+
+Quantitative comparison requires a caller-selected physical device. A managed
+emulator can exercise fixture mechanics but cannot produce a `passed` or
+`regressed` baseline claim. The versioned
+`.android-performance/config.json` remains in the project; raw Macrobenchmark,
+Baseline Profile, lint, and Perfetto evidence is retained outside the source
+tree. AndroidX may create transient Gradle `build/` outputs; the accepted
+Macrobenchmark JSON and explicit Baseline Profile file are copied into the
+requested external directory before they are accepted as evidence.
+
+Setup planning is read-only and confirmation-gated. Because this Node/POSIX
+runtime cannot atomically replace an existing pathname conditional on its
+inspected inode, Gradle and existing config changes are returned as an exact
+manual review preview rather than automatically overwritten. Create-only paths
+remain revalidated and exclusive.
+
+See the [acceptance record](docs/performance/2026-07-14-phase3a-acceptance.md)
+and [cognitive-debt record](docs/performance/2026-07-14-phase3a-cognitive-debt.md)
+for actual verification status, tradeoffs, and deferred work. Phase 3A does
+not include memory/leak analysis (Phase 3B), CI/device-farm integration,
+automatic Perfetto root-cause analysis, or release/publishing work.
+
 ## Development
 
 Install dependencies, run tests, and build the MCP server:
@@ -74,12 +106,13 @@ npm --prefix mcp-server test
 npm --prefix mcp-server run build
 ```
 
-Validate the plugin and the five focused skills:
+Validate the plugin and focused skills:
 
 ```bash
 for skill in ios-to-android-port android-project-scaffolding android-compose-ui-patterns android-compose-view-refactor android-liquid-glass-porting; do
   python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py "skills/$skill"
 done
+python3 ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/android-performance-audit
 python3 ~/.codex/skills/.system/plugin-creator/scripts/validate_plugin.py "$PWD"
 ```
 

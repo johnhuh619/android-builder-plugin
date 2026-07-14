@@ -12,7 +12,6 @@ export interface PerformanceTarget {
   readonly module: string;
   readonly variant: string;
   readonly applicationId: string;
-  readonly launchActivity?: string;
 }
 
 export interface PerformanceDisplay {
@@ -41,7 +40,6 @@ export interface UiSelector {
 export interface LaunchScenarioAction {
   readonly type: 'launch';
   readonly mode: PerformanceLaunchMode;
-  readonly timeoutMs: number;
 }
 
 export interface WaitForIdleScenarioAction {
@@ -65,7 +63,6 @@ export interface SwipeScenarioAction {
   readonly selector: UiSelector;
   readonly direction: PerformanceSwipeDirection;
   readonly distance: PerformanceSwipeDistance;
-  readonly durationMs?: number;
 }
 
 export type ScenarioAction =

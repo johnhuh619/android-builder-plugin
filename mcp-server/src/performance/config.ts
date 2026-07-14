@@ -47,8 +47,7 @@ const targetSchema = z
   .object({
     module: nonBlankString.max(256),
     variant: nonBlankString.max(128),
-    applicationId: nonBlankString.max(512),
-    launchActivity: nonBlankString.max(512).optional()
+    applicationId: nonBlankString.max(512)
   })
   .strict();
 
@@ -86,8 +85,7 @@ const scenarioActionSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('launch'),
-      mode: z.enum(['cold', 'warm']),
-      timeoutMs: boundedPositiveInteger(120_000)
+      mode: z.enum(['cold', 'warm'])
     })
     .strict(),
   z
@@ -114,8 +112,7 @@ const scenarioActionSchema = z.discriminatedUnion('type', [
       type: z.literal('swipe'),
       selector: selectorSchema,
       direction: z.enum(['up', 'down', 'left', 'right']),
-      distance: z.enum(['short', 'medium', 'long']),
-      durationMs: boundedPositiveInteger(10_000).optional()
+      distance: z.enum(['short', 'medium', 'long'])
     })
     .strict()
 ]);
@@ -134,7 +131,7 @@ const perfettoCaptureSchema = z
 
 const scenarioSchema = z
   .object({
-    id: nonBlankString.max(128),
+    id: nonBlankString.max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/, 'Scenario IDs must be safe Gradle and artifact identifiers.'),
     kind: z.enum(['startup', 'journey']),
     actions: z.array(scenarioActionSchema).min(1).max(MAX_ACTIONS_PER_SCENARIO),
     capturePerfetto: perfettoCaptureSchema.optional()
@@ -355,8 +352,7 @@ function normalizePerformanceConfig(config: ParsedPerformanceConfig): Performanc
   const target: PerformanceTarget = {
     module: config.target.module,
     variant: config.target.variant,
-    applicationId: config.target.applicationId,
-    ...(config.target.launchActivity === undefined ? {} : { launchActivity: config.target.launchActivity })
+    applicationId: config.target.applicationId
   };
   const devicePolicy: PerformanceDevicePolicy = {
     requirePhysicalDevice: true,
@@ -406,7 +402,7 @@ function normalizeScenarioAction(
 ): ScenarioAction {
   switch (action.type) {
     case 'launch':
-      return { type: 'launch', mode: action.mode, timeoutMs: action.timeoutMs };
+      return { type: 'launch', mode: action.mode };
     case 'waitForIdle':
       return { type: 'waitForIdle', timeoutMs: action.timeoutMs };
     case 'tap':
@@ -416,10 +412,9 @@ function normalizeScenarioAction(
     case 'swipe':
       return {
         type: 'swipe',
-        selector: copySelector(action.selector),
-        direction: action.direction,
-        distance: action.distance,
-        ...(action.durationMs === undefined ? {} : { durationMs: action.durationMs })
+      selector: copySelector(action.selector),
+      direction: action.direction,
+        distance: action.distance
       };
   }
 }

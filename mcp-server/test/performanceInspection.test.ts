@@ -55,7 +55,7 @@ function performanceConfig(targetModule = ':app', applicationId = 'com.example.p
       {
         id: 'cold-start',
         kind: 'startup',
-        actions: [{ type: 'launch', mode: 'cold', timeoutMs: 30_000 }]
+        actions: [{ type: 'launch', mode: 'cold' }]
       }
     ],
     thresholds: { startupMs: { maxRelativeRegression: 0.1 } },

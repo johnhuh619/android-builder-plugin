@@ -39,14 +39,15 @@ and Markdown Codex skills.
 - Quantitative measurement requires a caller-selected physical Android device.
   Never auto-select a device or present an AVD measurement as a comparative
   performance result.
-- `plan_performance_setup` is read-only. `apply_performance_setup` and
-  `update_performance_baseline` require an exact, single-use, expiring
-  confirmation token bound to a reviewed plan and immediately revalidated
-  file identities.
-- Runtime sessions never change project source. The only allowed source writes
-  are a previously confirmed setup transaction and a separately confirmed
-  baseline-summary update. Gradle caches/build directories are environment
-  products, not source modifications.
+- `plan_performance_setup` is read-only. `apply_performance_setup` requires an
+  exact, single-use, expiring confirmation token bound to a reviewed plan and
+  immediately revalidated file identities. `update_performance_baseline`
+  returns only an exact manual patch because existing config replacement lacks
+  a safe final-leaf compare-and-swap primitive.
+- Runtime sessions never change tracked project source. The only allowed source
+  writes are a previously confirmed setup transaction and a deliberately
+  reviewed manual baseline patch. Gradle caches/build directories are
+  environment products; accepted host JSON is copied to external evidence.
 - Raw trace/log/JUnit/benchmark output must live only in the requested output
   directory outside the project root. Do not add `.android-performance/` to
   `.gitignore`: its reviewed `config.json` is intentionally versioned in the
@@ -55,10 +56,12 @@ and Markdown Codex skills.
   symlinks, stale paths, partial setup, ambiguous scripts, and unsupported
   layouts with a safe `blocked` result and a manual route; never attempt a
   broad Gradle rewrite.
-- All setup mutations must use `lstat`/no-follow identity checks, exclusive
-  creation for new paths, same-directory atomic promotion for existing files,
-  and postimage-aware rollback that removes only files proven created by the
-  current transaction.
+- All setup mutations use `lstat`/no-follow identity checks and exclusive
+  creation for new paths. This runtime has no exposed inode-conditional
+  final-leaf replacement or deletion primitive, so a plan touching an existing
+  Gradle/config file is manual-only; automatic transactions apply only safe
+  create-only paths and preserve invocation-created paths for recovery rather
+  than risking pathname-based rollback deletion.
 - Use test-driven development: write or extend a focused failing test before
   implementation code for each task. Keep direct production changes scoped to
   the listed paths.
@@ -87,7 +90,7 @@ and Markdown Codex skills.
 | `apply_performance_setup` | `{ cwd, confirmationToken }` | Confirmed project setup only | Created/changed paths or safe no-write failure |
 | `run_performance_session` | `{ cwd, deviceId, outputDir, scenarioIds? }` | Output directory only | Durable performance summary with one terminal status |
 | `capture_perfetto_trace` | `{ deviceId, packageName, outputDir, durationMs, categories? }` | Output directory only | Nonempty trace plus concise trace metadata |
-| `update_performance_baseline` | `{ cwd, summaryPath, confirmationToken? }` | Confirmed config-only update | First call previews/token; second applies exactly that update |
+| `update_performance_baseline` | `{ cwd, summaryPath, confirmationToken? }` | Read-only manual preview | Returns an exact compatible first-baseline patch; token-based existing-file apply is intentionally unavailable |
 
 The valid terminal statuses are `passed`, `regressed`, `inconclusive`,
 `blocked`, and `failed`. A measured value above a compatible threshold is
@@ -108,7 +111,6 @@ export interface PerformanceConfig {
     module: string;
     variant: string;
     applicationId: string;
-    launchActivity?: string;
   };
   devicePolicy: {
     requirePhysicalDevice: true;
@@ -131,11 +133,11 @@ export type PerformanceScenario = {
 };
 
 export type ScenarioAction =
-  | { type: 'launch'; mode: 'cold' | 'warm'; timeoutMs: number }
+  | { type: 'launch'; mode: 'cold' | 'warm' }
   | { type: 'waitForIdle'; timeoutMs: number }
   | { type: 'tap'; selector: UiSelector }
   | { type: 'typeText'; selector: UiSelector; text: string }
-  | { type: 'swipe'; selector: UiSelector; direction: 'up' | 'down' | 'left' | 'right'; distance: 'short' | 'medium' | 'long'; durationMs?: number };
+  | { type: 'swipe'; selector: UiSelector; direction: 'up' | 'down' | 'left' | 'right'; distance: 'short' | 'medium' | 'long' };
 
 export interface UiSelector {
   resourceId?: string;
@@ -410,14 +412,35 @@ unrecognized source.
 
 ## Task 5: Build The Benchmark, Artifact, And Perfetto Primitives
 
+> **Implementation amendment (2026-07-14):** Task 4 review established that
+> Node/POSIX exposes no inode-conditional pathname replacement or deletion.
+> The implementation must therefore return a reviewable `manual_required`
+> preview for plans containing existing-file Gradle patches, and must make no
+> automatic mutation for that case. It may safely apply only exclusive
+> creations. Fixture acceptance must use a manually applied, independently
+> reviewed fixture for build/session mechanics; it must not claim that the
+> automatic patch transaction succeeded.
+>
+> The initial generated Java harness was also only an asset-read smoke test.
+> This task expands `setupPlan.ts` and its tests in addition to the files below
+> so generated source uses `MacrobenchmarkRule`/UI Automator and the reviewed
+> configuration asset. An asset-read test alone is not performance evidence.
+>
+> `capture_perfetto_trace` gains required `cwd` despite the original input
+> table omitting it. This lets the standalone operation reject an output path
+> equal to or inside the project root, matching the all-tools source/output
+> boundary.
+
 **Files:**
 
 - Create: `mcp-server/src/performance/benchmark.ts`
 - Create: `mcp-server/src/performance/perfetto.ts`
 - Create: `mcp-server/src/performance/sessionArtifacts.ts`
+- Modify: `mcp-server/src/performance/setupPlan.ts`
 - Create: `mcp-server/test/performanceBenchmark.test.ts`
 - Create: `mcp-server/test/perfetto.test.ts`
 - Create: `mcp-server/test/performanceSessionArtifacts.test.ts`
+- Modify: `mcp-server/test/performanceSetupPlan.test.ts`
 
 **Produces:** bounded Macrobenchmark/Baseline Profile task parsing, optional
 Perfetto capture, and durable external session evidence.
@@ -613,8 +636,9 @@ new tools use explicit schemas/inputs.
 
   Require an explicit managed-AVD name and absolute external output path. Use
   a disposable Compose project created via the existing scaffold, then prove
-  inspect → plan → exact confirmed apply → build configuration → lint routing
-  and source/write boundaries. It may run an AVD Macrobenchmark for mechanics
+  inspect → reviewed manual Gradle setup → configuration-only confirmed apply
+  when applicable → build configuration → lint routing and source/write
+  boundaries. It may run an AVD Macrobenchmark for mechanics
   but must mark results `fixture-only` and never compare/gate performance.
 
 - [ ] **Step 2: Build the physical runner with hard inputs.**

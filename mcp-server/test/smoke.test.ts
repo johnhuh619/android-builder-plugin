@@ -39,14 +39,16 @@ describe('MCP server bootstrap', () => {
     expect(server).toBeDefined();
   });
 
-  it('registers the Phase 2 MCP tool set', () => {
+  it('registers the backwards-compatible Phase 3A MCP tool set', () => {
     const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
 
     expect(Object.keys(server._registeredTools).sort()).toEqual(
       [
         'android_doctor',
+        'apply_performance_setup',
         'assemble_debug',
         'capture_logcat',
+        'capture_perfetto_trace',
         'clear_app_data',
         'clear_session_defaults',
         'detect_project',
@@ -59,13 +61,16 @@ describe('MCP server bootstrap', () => {
         'get_emulator_status',
         'get_session_defaults',
         'install_apk',
+        'inspect_performance_project',
         'launch_app',
         'list_avds',
         'list_devices',
         'list_gradle_tasks',
         'press_key',
+        'plan_performance_setup',
         'run_gradle',
         'run_instrumented_tests',
+        'run_performance_session',
         'run_unit_tests',
         'scaffold_compose_app',
         'screenshot',
@@ -81,10 +86,11 @@ describe('MCP server bootstrap', () => {
         'tap_element',
         'type_text',
         'uninstall_app',
+        'update_performance_baseline',
         'wipe_emulator'
       ].sort()
     );
-    expect(Object.keys(server._registeredTools)).toHaveLength(38);
+    expect(Object.keys(server._registeredTools)).toHaveLength(44);
   });
 
   it('enforces explicit nonblank AVD names while status may use defaults', () => {

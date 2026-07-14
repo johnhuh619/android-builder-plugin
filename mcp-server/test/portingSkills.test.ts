@@ -396,8 +396,8 @@ function publicToolContractViolations(
   const deferredTools = new Set<string>(deferredAndroidTools);
   const publicContent = Object.values(files).join('\n');
 
-  if (registryTools.size !== 38) {
-    violations.push(`Expected exactly 38 registered MCP tools; found ${registryTools.size}.`);
+  if (registryTools.size !== 44) {
+    violations.push(`Expected exactly 44 registered MCP tools; found ${registryTools.size}.`);
   }
 
   for (const [relativePath, content] of Object.entries(files)) {
@@ -756,10 +756,10 @@ describe('lean porting skills', () => {
     ]);
   });
 
-  it('audits every Task 5 Android tool claim against the actual 38-tool registry', () => {
+  it('audits every Task 5 Android tool claim against the actual 44-tool registry', () => {
     const registryTools = registeredToolNames();
 
-    expect(registryTools.size).toBe(38);
+    expect(registryTools.size).toBe(44);
     expect(publicToolContractViolations(readTask5PublicFiles(), registryTools)).toEqual([]);
   });
 

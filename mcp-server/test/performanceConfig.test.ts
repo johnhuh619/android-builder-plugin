@@ -49,8 +49,7 @@ function validConfig() {
     target: {
       module: ':app',
       variant: 'release',
-      applicationId: 'com.example.performance',
-      launchActivity: '.MainActivity'
+      applicationId: 'com.example.performance'
     },
     devicePolicy: {
       requirePhysicalDevice: true,
@@ -72,8 +71,7 @@ function validConfig() {
         actions: [
           {
             type: 'launch',
-            mode: 'cold',
-            timeoutMs: 30_000
+            mode: 'cold'
           }
         ]
       }
@@ -159,6 +157,28 @@ describe('performance configuration', () => {
     });
 
     expectInvalid(config);
+  });
+
+  it('rejects scenario IDs and action fields the generated Java harness cannot preserve exactly', () => {
+    const unsafeId = validConfig();
+    unsafeId.scenarios[0]!.id = 'cold start/one';
+    expectInvalid(unsafeId);
+
+    const unsupportedTarget = validConfig();
+    unsupportedTarget.target = { ...unsupportedTarget.target, launchActivity: '.MainActivity' };
+    expectInvalid(unsupportedTarget);
+
+    const unsupportedSwipeDuration = validConfig();
+    unsupportedSwipeDuration.scenarios = [{
+      id: 'journey',
+      kind: 'journey',
+      actions: [{ type: 'swipe', selector: { resourceId: 'list' }, direction: 'up', distance: 'medium', durationMs: 100 }]
+    }];
+    expectInvalid(unsupportedSwipeDuration);
+
+    const unsupportedLaunchTimeout = validConfig();
+    unsupportedLaunchTimeout.scenarios[0]!.actions[0] = { type: 'launch', mode: 'cold', timeoutMs: 30_000 };
+    expectInvalid(unsupportedLaunchTimeout);
   });
 
   it.each([

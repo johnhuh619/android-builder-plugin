@@ -26,7 +26,7 @@ import {
 import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure } from '../shared/result.js';
 
-type JsonTextContent = { content: [{ type: 'text'; text: string }] };
+export type JsonTextContent = { content: [{ type: 'text'; text: string }] };
 
 const LOGCAT_START_STABLE_MS = 1_000;
 const LOGCAT_STOP_TIMEOUT_MS = 2_000;

@@ -10,7 +10,9 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "dev:mcp": "tsx src/index.ts",
-    "mcp": "node dist/index.js"
+    "mcp": "node dist/index.js",
+    "performance:fixture": "node scripts/performance-fixture-acceptance.mjs",
+    "performance:live": "node scripts/performance-live-acceptance.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

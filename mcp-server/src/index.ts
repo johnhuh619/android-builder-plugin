@@ -43,8 +43,17 @@ import {
   handleUninstallApp,
   handleWipeEmulator
 } from './tools/handlers.js';
+import {
+  handleApplyPerformanceSetup,
+  handleCapturePerfettoTrace,
+  handleInspectPerformanceProject,
+  handlePlanPerformanceSetup,
+  handleRunPerformanceSession,
+  handleUpdatePerformanceBaseline
+} from './tools/performanceHandlers.js';
 
 const avdNameSchema = z.string().trim().min(1, 'avdName must not be blank');
+const nonBlankStringSchema = z.string().trim().min(1, 'value must not be blank');
 
 export function createServer(): McpServer {
   const server = new McpServer({
@@ -449,6 +458,73 @@ export function createServer(): McpServer {
       inputSchema: { deviceId: z.string(), keyCode: z.string() }
     },
     handlePressKey
+  );
+
+  server.registerTool(
+    'inspect_performance_project',
+    {
+      description: 'Inspect a Gradle project and its performance configuration without writing.',
+      inputSchema: { cwd: nonBlankStringSchema }
+    },
+    (input) => handleInspectPerformanceProject(input)
+  );
+
+  server.registerTool(
+    'plan_performance_setup',
+    {
+      description: 'Return an exact read-only performance setup or manual-review plan.',
+      inputSchema: { cwd: nonBlankStringSchema, configuration: z.unknown().optional() }
+    },
+    (input) => handlePlanPerformanceSetup(input)
+  );
+
+  server.registerTool(
+    'apply_performance_setup',
+    {
+      description: 'Apply only a still-valid confirmed create-only performance setup plan.',
+      inputSchema: { cwd: nonBlankStringSchema, confirmationToken: nonBlankStringSchema }
+    },
+    (input) => handleApplyPerformanceSetup(input)
+  );
+
+  server.registerTool(
+    'run_performance_session',
+    {
+      description: 'Run one or more configured Macrobenchmark scenarios on an explicitly selected physical device.',
+      inputSchema: {
+        cwd: nonBlankStringSchema,
+        deviceId: nonBlankStringSchema,
+        outputDir: nonBlankStringSchema,
+        scenarioIds: z.array(nonBlankStringSchema).min(1).max(100).refine((values) => new Set(values).size === values.length, 'scenarioIds must be unique').optional()
+      }
+    },
+    async (input) => await handleRunPerformanceSession(input)
+  );
+
+  server.registerTool(
+    'capture_perfetto_trace',
+    {
+      description: 'Capture a bounded Perfetto trace for an explicit device into an external output directory.',
+      inputSchema: {
+        cwd: nonBlankStringSchema,
+        deviceId: nonBlankStringSchema,
+        packageName: nonBlankStringSchema,
+        outputDir: nonBlankStringSchema,
+        durationMs: z.number().int().min(1_000).max(120_000),
+        categories: z.array(nonBlankStringSchema).max(32).refine((values) => new Set(values).size === values.length, 'categories must be unique').optional(),
+        sessionId: nonBlankStringSchema
+      }
+    },
+    async (input) => await handleCapturePerfettoTrace(input)
+  );
+
+  server.registerTool(
+    'update_performance_baseline',
+    {
+      description: 'Prepare a reviewed baseline update from an external passed performance summary.',
+      inputSchema: { cwd: nonBlankStringSchema, summaryPath: nonBlankStringSchema, confirmationToken: nonBlankStringSchema.optional() }
+    },
+    (input) => handleUpdatePerformanceBaseline(input)
   );
 
   return server;

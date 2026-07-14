@@ -151,7 +151,11 @@ before/after content or bounded patch for an existing build file, a file
 identity snapshot, and a confirmation token derived from that plan.
 
 "apply_performance_setup" requires the exact unexpired confirmation token. It
-revalidates all file identities immediately before writing. It may create:
+revalidates all file identities immediately before writing. Because Node/POSIX
+does not expose an inode-conditional final-leaf replacement or deletion API,
+plans that would patch an existing Gradle or config file are exact
+`manual_required` previews with no write token. Only revalidated exclusive
+create-only paths may be applied automatically. It may create:
 
 - ".android-performance/config.json";
 - a dedicated "performance-benchmark/" Gradle module;
@@ -163,7 +167,8 @@ Every generated source file carries a plugin ownership marker. Existing
 benchmark modules, unrecognized Gradle layouts, symlinked targets, or a changed
 plan identity cause a safe failure with no write. The setup tool never
 overwrites a user-owned module or build-script section. On a transaction
-failure, it removes only files proven to have been created by that invocation.
+failure, it preserves invocation-created paths with recovery guidance rather
+than risking pathname-based rollback deletion after a user replacement.
 
 If a project already has a recognized benchmark and Baseline Profile setup,
 the tool maps the configuration to it and does not create a second module.
@@ -177,15 +182,16 @@ the tool maps the configuration to it and does not create a second module.
 | apply_performance_setup | Explicitly confirmed writes only | Apply a still-valid plan transactionally and return every created or changed path. |
 | run_performance_session | Writes only below the output directory | Qualify the selected physical device, run advisory lint and declared Macrobenchmark/Profile work, collect evidence, compare a compatible baseline, and write the session summary. |
 | capture_perfetto_trace | Writes only below the output directory | Capture a bounded trace for a selected package and device, then return trace metadata and a concise metric summary. |
-| update_performance_baseline | Explicitly confirmed versioned-config write | Update a compatible baseline from a successful measured session. It refuses regressed, blocked, failed, and inconclusive sessions. |
+| update_performance_baseline | Read-only exact manual preview | Return a compatible first-baseline patch from a successful measured session. Existing config replacement is never automatically applied. |
 
 The existing generic Gradle, ADB, screenshot, hierarchy, and artifact tools
 remain primitives. A Phase 3A success or regression is reported only through
 the typed performance result contract.
 
-Running a performance session does not change project source outside a
-previously approved setup plan. Normal Gradle build-cache activity is treated
-as an environment-side build product, not as an approved source modification.
+Running a performance session does not change tracked project source outside a
+previously approved setup plan. Normal Gradle build-cache activity (including
+AndroidX host JSON reports) is treated as an environment-side build product;
+the plugin copies the one accepted report to external evidence before parsing.
 
 ## Device Qualification
 
