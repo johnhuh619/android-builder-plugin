@@ -167,6 +167,12 @@ function addCompleteSetup(root: string, marker = true): void {
       '}',
       '',
       'android {',
+      '  namespace = "androidbuildmcp.performance"',
+      '  compileSdk {',
+      '    version = release(36) {',
+      '      minorApiLevel = 1',
+      '    }',
+      '  }',
       '  targetProjectPath = ":app"',
       '}',
       '',
@@ -259,6 +265,28 @@ describe('read-only performance project inspection', () => {
       status: 'recognized',
       setup: { state: 'recognized', ownership: 'recognized_external' }
     });
+  });
+
+  it.each([
+    [
+      'a Groovy command-form plugin declaration',
+      (source: string) => source.replace('  id("com.android.test")', "  id 'com.android.test'")
+    ],
+    [
+      'a Groovy command-form dependency declaration',
+      (source: string) => source.replace('  implementation("androidx.test:runner:1.6.2")', "  implementation 'androidx.test:runner:1.6.2'")
+    ]
+  ])('does not recognize a KTS benchmark build containing %s', (_label, mutate) => {
+    const root = createKtsFixture();
+    addCompleteSetup(root);
+    const benchmarkPath = 'performance-benchmark/build.gradle.kts';
+    const source = readFileSync(join(root, benchmarkPath), 'utf8');
+    write(root, benchmarkPath, mutate(source));
+
+    const result = inspectPerformanceProject({ cwd: root });
+
+    expect(result.status).toBe('unsupported');
+    expect(result.nextActions.join(' ')).toMatch(/manual/i);
   });
 
   it.each([

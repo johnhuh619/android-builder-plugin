@@ -53,6 +53,16 @@ export interface GradlePluginDeclaration {
   readonly applyFalse: boolean;
 }
 
+/**
+ * A root catalog alias resolved only from its static `[plugins]` table. A null
+ * id means the alias could not be resolved safely and must not be used to
+ * infer plugin ownership.
+ */
+export interface ResolvedGradlePluginAlias {
+  readonly alias: string;
+  readonly pluginId: string | null;
+}
+
 export interface GradleDependencyDeclaration {
   readonly configuration: string;
   readonly projectPath: string | null;
@@ -109,6 +119,7 @@ export interface AcceptedPerformanceGradleInspection {
   readonly projectRoot: ExistingPerformancePathSnapshot;
   readonly settings: InspectedGradleFile;
   readonly rootBuild: InspectedGradleFile;
+  readonly rootPluginAliases: readonly ResolvedGradlePluginAlias[];
   readonly ownershipMarkers: {
     readonly settings: boolean;
     readonly rootBuild: boolean;
@@ -211,9 +222,9 @@ export function readPerformancePathText(projectRoot: string, candidate: string):
   return Object.freeze({ snapshot, text });
 }
 
-export function scanStaticGradleBlocks(source: string): StaticGradleBlockScan {
+export function scanStaticGradleBlocks(source: string, dsl: GradleDsl = 'kts'): StaticGradleBlockScan {
   try {
-    const lexed = lexGradle(source);
+    const lexed = lexGradle(source, dsl);
     const blocks = namedTopLevelBlocks(lexed, ['plugins', 'dependencies']);
     for (const name of ['plugins', 'dependencies'] as const) {
       const matching = blocks.filter((block) => block.name === name);
@@ -222,9 +233,9 @@ export function scanStaticGradleBlocks(source: string): StaticGradleBlockScan {
       }
       if (matching.length === 1) {
         if (name === 'plugins') {
-          parseStaticPlugins(lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex));
+          parseStaticPlugins(lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex), dsl);
         } else {
-          parseStaticDependencies(lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex));
+          parseStaticDependencies(lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex), dsl);
         }
       }
     }
@@ -263,7 +274,9 @@ export function inspectPerformanceGradle(input: {
     const gradleVersion = parseWrapperVersion(wrapperText.text);
 
     const rootBuildFile = inspectGradleFile(root, rootBuild.path);
-    const rootAgp = resolveRootAgp(root, rootBuildFile, snapshots);
+    const rootPluginCatalog = readRootPluginCatalog(root, rootBuildFile, snapshots);
+    const rootPluginAliases = resolveRootPluginAliases(rootBuildFile.plugins, rootPluginCatalog);
+    const rootAgp = resolveRootAgp(rootBuildFile, rootPluginCatalog);
 
     const moduleDirectories = settingsLayout.includedModules.map((projectPath) => {
       const directoryPath = resolveModuleDirectory(root, projectPath, settingsLayout.projectDirectories);
@@ -299,6 +312,7 @@ export function inspectPerformanceGradle(input: {
       projectRoot: rootSnapshot,
       settings: publicGradleFile(settingsFile),
       rootBuild: publicGradleFile(rootBuildFile),
+      rootPluginAliases: freezeArray(rootPluginAliases),
       ownershipMarkers: Object.freeze({
         settings: hasPerformanceOwnershipMarker(settingsFile.source),
         rootBuild: hasPerformanceOwnershipMarker(rootBuildFile.source),
@@ -366,7 +380,143 @@ function literalGradleProperty(
     return null;
   }
   const body = lexed.tokens.slice(matching[0]!.openIndex + 1, matching[0]!.closeIndex);
+  if (blockName === 'android' && propertyName === 'targetProjectPath') {
+    return parseCanonicalBenchmarkAndroidTargetProjectPath(body, file.dsl);
+  }
   return parseCanonicalLiteralGradleProperty(body, propertyName);
+}
+
+/**
+ * The generated AGP 9 benchmark module needs a namespace and the fixture's
+ * 36.1 compile SDK declaration as well as targetProjectPath. Keep recognition
+ * closed: only those three static android entries are accepted.
+ */
+function parseCanonicalBenchmarkAndroidTargetProjectPath(
+  tokens: readonly GradleToken[],
+  dsl: GradleDsl
+): string | null {
+  let index = 0;
+  let namespaceSeen = false;
+  let compileSdkSeen = false;
+  let targetProjectPath: string | null = null;
+  while (index < tokens.length) {
+    while (tokens[index]?.kind === 'newline' || tokens[index]?.value === ';') {
+      index += 1;
+    }
+    if (index >= tokens.length) {
+      break;
+    }
+    const name = tokens[index];
+    if (name?.kind !== 'identifier') {
+      return null;
+    }
+    if (name.value === 'compileSdk') {
+      if (compileSdkSeen || tokens[index + 1]?.kind !== 'symbol' || tokens[index + 1]?.value !== '{') {
+        return null;
+      }
+      const close = matchingBrace(tokens, index + 1);
+      if (close === null || !isCanonicalFixtureCompileSdk(tokens.slice(index + 2, close))) {
+        return null;
+      }
+      compileSdkSeen = true;
+      const next = nextCanonicalAndroidStatement(tokens, close + 1);
+      if (next === null) {
+        return null;
+      }
+      index = next;
+      continue;
+    }
+    if (name.value !== 'namespace' && name.value !== 'targetProjectPath') {
+      return null;
+    }
+    const parsed = parseStaticAndroidStringProperty(tokens, index + 1, dsl);
+    if (parsed === null) {
+      return null;
+    }
+    if (name.value === 'namespace') {
+      if (namespaceSeen || parsed.value !== 'androidbuildmcp.performance') {
+        return null;
+      }
+      namespaceSeen = true;
+    } else {
+      if (targetProjectPath !== null) {
+        return null;
+      }
+      targetProjectPath = parsed.value;
+    }
+    const next = nextCanonicalAndroidStatement(tokens, parsed.nextIndex);
+    if (next === null) {
+      return null;
+    }
+    index = next;
+  }
+  return namespaceSeen && compileSdkSeen ? targetProjectPath : null;
+}
+
+function parseStaticAndroidStringProperty(
+  tokens: readonly GradleToken[],
+  start: number,
+  dsl: GradleDsl
+): { readonly value: string; readonly nextIndex: number } | null {
+  let index = start;
+  const assigned = tokens[index]?.kind === 'symbol' && tokens[index]?.value === '=';
+  if (assigned) {
+    index += 1;
+  }
+  const value = tokens[index];
+  if (
+    assigned !== (dsl === 'kts') ||
+    value?.kind !== 'string' ||
+    value.quote !== (dsl === 'kts' ? '"' : "'") ||
+    value.interpolated ||
+    value.value.includes('\\') ||
+    value.value.includes('\r') ||
+    value.value.includes('\n')
+  ) {
+    return null;
+  }
+  return { value: value.value, nextIndex: index + 1 };
+}
+
+/** Require an actual Gradle statement boundary instead of accepting token soup. */
+function nextCanonicalAndroidStatement(tokens: readonly GradleToken[], start: number): number | null {
+  let index = start;
+  let separated = false;
+  while (tokens[index]?.kind === 'newline' || tokens[index]?.value === ';') {
+    separated = true;
+    index += 1;
+  }
+  return index === tokens.length || separated ? index : null;
+}
+
+function matchingBrace(tokens: readonly GradleToken[], openIndex: number): number | null {
+  let depth = 0;
+  for (let index = openIndex; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token?.kind !== 'symbol') {
+      continue;
+    }
+    if (token.value === '{') {
+      depth += 1;
+    } else if (token.value === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+      if (depth < 0) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function isCanonicalFixtureCompileSdk(tokens: readonly GradleToken[]): boolean {
+  const compact = tokens
+    .filter((token) => token.kind !== 'newline')
+    .map((token) => token.value)
+    .join('');
+  return compact === 'version=release(36){minorApiLevel=1}';
 }
 
 function hasOnlyStaticBenchmarkTopLevelBlocks(lexed: LexedGradleSource): boolean {
@@ -488,10 +638,10 @@ function inspectGradleFile(root: string, path: string): ParsedGradleFile {
     throw new PerformanceGradleError('AMBIGUOUS_STATIC_BLOCK', `Expected at most one top-level plugins/dependencies block: ${path}`);
   }
   const plugins = pluginBlocks.length === 1
-    ? parseStaticPlugins(lexed.tokens.slice(pluginBlocks[0]!.openIndex + 1, pluginBlocks[0]!.closeIndex))
+    ? parseStaticPlugins(lexed.tokens.slice(pluginBlocks[0]!.openIndex + 1, pluginBlocks[0]!.closeIndex), dsl)
     : [];
   const dependencies = dependencyBlocks.length === 1
-    ? parseStaticDependencies(lexed.tokens.slice(dependencyBlocks[0]!.openIndex + 1, dependencyBlocks[0]!.closeIndex))
+    ? parseStaticDependencies(lexed.tokens.slice(dependencyBlocks[0]!.openIndex + 1, dependencyBlocks[0]!.closeIndex), dsl)
     : [];
   return freezeGradleFile({
     snapshot,
@@ -518,10 +668,39 @@ function requireInspectionPathBudget(includedModuleCount: number): void {
   }
 }
 
-function resolveRootAgp(
+interface RootPluginCatalog {
+  readonly snapshot: PerformancePathSnapshot;
+  readonly text: string | null;
+}
+
+function readRootPluginCatalog(
   root: string,
   rootBuild: ParsedGradleFile,
   snapshots: PerformancePathSnapshot[]
+): RootPluginCatalog | null {
+  if (!rootBuild.plugins.some((plugin) => plugin.alias !== null)) {
+    return null;
+  }
+  const catalog = readPerformancePathText(root, join(root, CATALOG_PATH));
+  snapshots.push(catalog.snapshot);
+  return Object.freeze({ snapshot: catalog.snapshot, text: catalog.text });
+}
+
+function resolveRootPluginAliases(
+  plugins: readonly GradlePluginDeclaration[],
+  catalog: RootPluginCatalog | null
+): readonly ResolvedGradlePluginAlias[] {
+  const ids = catalog?.text === null || catalog === null
+    ? new Map<string, string>()
+    : parseCatalogPluginAliases(catalog.text);
+  return plugins
+    .flatMap((plugin) => plugin.alias === null ? [] : [{ alias: plugin.alias, pluginId: ids.get(plugin.alias) ?? null }])
+    .map((entry) => Object.freeze(entry));
+}
+
+function resolveRootAgp(
+  rootBuild: ParsedGradleFile,
+  catalog: RootPluginCatalog | null
 ): string | null {
   requireExactlyOneNamedBlock(rootBuild, 'plugins', 'root plugins');
   const androidDeclarations = rootBuild.plugins.filter(
@@ -540,9 +719,7 @@ function resolveRootAgp(
   if (!declaration.applyFalse) {
     throw new PerformanceGradleError('AGP_UNRESOLVABLE', 'The catalog Android plugin alias must use apply false in the root build.');
   }
-  const catalog = readPerformancePathText(root, join(root, CATALOG_PATH));
-  snapshots.push(catalog.snapshot);
-  if (catalog.text === null) {
+  if (catalog?.text === null || catalog === null) {
     throw new PerformanceGradleError('AGP_UNRESOLVABLE', 'The Android plugin alias requires the strict scaffold version catalog.');
   }
   const version = parseStrictScaffoldCatalog(catalog.text);
@@ -676,6 +853,81 @@ function parseStrictScaffoldCatalog(source: string): string | null {
     return null;
   }
   return androidPlugin.id === 'com.android.application' && androidPlugin.versionRef === 'agp' ? agp : null;
+}
+
+/**
+ * Resolve only literal version-catalog plugin aliases. Unknown or malformed
+ * entries deliberately remain absent so callers can fail closed rather than
+ * guessing what an alias applies.
+ */
+function parseCatalogPluginAliases(source: string): ReadonlyMap<string, string> {
+  const aliases = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  let section = '';
+
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line.length === 0) {
+      continue;
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      section = line.slice(1, -1).trim();
+      continue;
+    }
+    if (section !== 'plugins') {
+      continue;
+    }
+    const equals = line.indexOf('=');
+    if (equals === -1) {
+      continue;
+    }
+    const alias = catalogPluginAlias(line.slice(0, equals).trim());
+    if (alias === null) {
+      continue;
+    }
+    const pluginId = parseTomlPluginIdInlineTable(line.slice(equals + 1).trim());
+    if (pluginId === null || aliases.has(alias) || ambiguous.has(alias)) {
+      aliases.delete(alias);
+      ambiguous.add(alias);
+      continue;
+    }
+    aliases.set(alias, pluginId);
+  }
+  return aliases;
+}
+
+function catalogPluginAlias(key: string): string | null {
+  if (!/^[A-Za-z0-9_.-]+$/.test(key)) {
+    return null;
+  }
+  const segments = key.split(/[_.-]+/);
+  if (segments.some((segment) => segment.length === 0)) {
+    return null;
+  }
+  return `libs.plugins.${segments.join('.')}`;
+}
+
+function parseTomlPluginIdInlineTable(value: string): string | null {
+  if (!value.startsWith('{') || !value.endsWith('}')) {
+    return null;
+  }
+  let id: string | null = null;
+  for (const field of splitTomlFields(value.slice(1, -1))) {
+    const equals = field.indexOf('=');
+    if (equals === -1) {
+      return null;
+    }
+    const key = field.slice(0, equals).trim();
+    if (key !== 'id') {
+      continue;
+    }
+    const parsed = parseTomlQuotedString(field.slice(equals + 1).trim());
+    if (parsed === null || id !== null) {
+      return null;
+    }
+    id = parsed;
+  }
+  return id;
 }
 
 function parseTomlPluginInlineTable(value: string): { id: string; versionRef: string } | null {
@@ -1239,13 +1491,13 @@ function hasAndroidApplicationPlugin(plugins: readonly GradlePluginDeclaration[]
   );
 }
 
-function parseStaticPlugins(tokens: readonly GradleToken[]): GradlePluginDeclaration[] {
+function parseStaticPlugins(tokens: readonly GradleToken[], dsl: GradleDsl): GradlePluginDeclaration[] {
   const declarations: GradlePluginDeclaration[] = [];
   for (const statement of splitStatements(tokens)) {
     if (statement.length === 0) {
       continue;
     }
-    const declaration = parsePluginDeclaration(statement);
+    const declaration = parsePluginDeclaration(statement, dsl);
     if (declaration === null) {
       throw new PerformanceGradleError('COMPUTED_STATIC_BLOCK', 'plugins block must contain only static literal id(...) or alias(libs.plugins...) declarations.');
     }
@@ -1254,7 +1506,7 @@ function parseStaticPlugins(tokens: readonly GradleToken[]): GradlePluginDeclara
   return declarations;
 }
 
-function parsePluginDeclaration(tokens: readonly GradleToken[]): GradlePluginDeclaration | null {
+function parsePluginDeclaration(tokens: readonly GradleToken[], dsl: GradleDsl): GradlePluginDeclaration | null {
   const first = tokens[0];
   if (first?.kind !== 'identifier') {
     return null;
@@ -1263,7 +1515,7 @@ function parsePluginDeclaration(tokens: readonly GradleToken[]): GradlePluginDec
   let id: string | null = null;
   let alias: string | null = null;
   if (first.value === 'id') {
-    const parsed = parsePluginIdArgument(tokens, index);
+    const parsed = parsePluginIdArgument(tokens, index, dsl);
     if (parsed === null) {
       return null;
     }
@@ -1283,7 +1535,7 @@ function parsePluginDeclaration(tokens: readonly GradleToken[]): GradlePluginDec
   let version: string | null = null;
   if (tokens[index]?.kind === 'identifier' && tokens[index]?.value === 'version') {
     const candidate = tokens[index + 1];
-    if (candidate?.kind !== 'string' || candidate.interpolated) {
+    if (candidate?.kind !== 'string' || candidate.interpolated || candidate.quote !== quoteForDsl(dsl)) {
       return null;
     }
     version = candidate.value;
@@ -1301,14 +1553,24 @@ function parsePluginDeclaration(tokens: readonly GradleToken[]): GradlePluginDec
   return index === tokens.length ? { id, alias, version, applyFalse } : null;
 }
 
-function parsePluginIdArgument(tokens: readonly GradleToken[], start: number): { readonly value: string; readonly nextIndex: number } | null {
-  if (tokens[start]?.value === '(') {
-    if (tokens[start + 1]?.kind !== 'string' || tokens[start + 1]?.interpolated || tokens[start + 2]?.value !== ')') {
+function parsePluginIdArgument(
+  tokens: readonly GradleToken[],
+  start: number,
+  dsl: GradleDsl
+): { readonly value: string; readonly nextIndex: number } | null {
+  if (dsl === 'kts') {
+    if (
+      tokens[start]?.value !== '(' ||
+      tokens[start + 1]?.kind !== 'string' ||
+      tokens[start + 1]?.interpolated ||
+      tokens[start + 1]?.quote !== '"' ||
+      tokens[start + 2]?.value !== ')'
+    ) {
       return null;
     }
     return { value: tokens[start + 1]!.value, nextIndex: start + 3 };
   }
-  if (tokens[start]?.kind === 'string' && !tokens[start]?.interpolated) {
+  if (tokens[start]?.kind === 'string' && !tokens[start]?.interpolated && tokens[start]?.quote === "'") {
     return { value: tokens[start]!.value, nextIndex: start + 1 };
   }
   return null;
@@ -1326,13 +1588,13 @@ function parsePluginAliasArgument(tokens: readonly GradleToken[], start: number)
   return path !== null && path.startsWith('libs.plugins.') ? { value: path, nextIndex: close + 1 } : null;
 }
 
-function parseStaticDependencies(tokens: readonly GradleToken[]): GradleDependencyDeclaration[] {
+function parseStaticDependencies(tokens: readonly GradleToken[], dsl: GradleDsl): GradleDependencyDeclaration[] {
   const dependencies: GradleDependencyDeclaration[] = [];
   for (const statement of splitStatements(tokens)) {
     if (statement.length === 0) {
       continue;
     }
-    const parsed = parseDependencyDeclaration(statement);
+    const parsed = parseDependencyDeclaration(statement, dsl);
     if (parsed === null) {
       throw new PerformanceGradleError('COMPUTED_STATIC_BLOCK', 'dependencies block must contain only static literal dependency declarations.');
     }
@@ -1341,21 +1603,25 @@ function parseStaticDependencies(tokens: readonly GradleToken[]): GradleDependen
   return dependencies;
 }
 
-function parseDependencyDeclaration(tokens: readonly GradleToken[]): GradleDependencyDeclaration | null {
+function parseDependencyDeclaration(tokens: readonly GradleToken[], dsl: GradleDsl): GradleDependencyDeclaration | null {
   const configuration = tokens[0];
   if (configuration?.kind !== 'identifier') {
     return null;
   }
   const expressionTokens = tokens.slice(1);
   let expressions: readonly StaticExpression[] | null;
-  if (expressionTokens[0]?.value === '(') {
+  const parenthesized = expressionTokens[0]?.value === '(';
+  if (parenthesized !== (dsl === 'kts')) {
+    return null;
+  }
+  if (parenthesized) {
     const close = matchingParen(expressionTokens, 0);
     if (close === null || close !== expressionTokens.length - 1) {
       return null;
     }
-    expressions = parseStaticExpressionList(expressionTokens.slice(1, close));
+    expressions = parseStaticExpressionList(expressionTokens.slice(1, close), dsl);
   } else {
-    expressions = parseStaticExpressionList(expressionTokens);
+    expressions = parseStaticExpressionList(expressionTokens, dsl);
   }
   if (expressions === null || expressions.length !== 1) {
     return null;
@@ -1375,11 +1641,11 @@ type StaticExpression =
   | { readonly kind: 'alias'; readonly value: string }
   | { readonly kind: 'call'; readonly name: string; readonly args: readonly StaticExpression[] };
 
-function parseStaticExpressionList(tokens: readonly GradleToken[]): readonly StaticExpression[] | null {
+function parseStaticExpressionList(tokens: readonly GradleToken[], dsl: GradleDsl): readonly StaticExpression[] | null {
   const expressions: StaticExpression[] = [];
   let index = 0;
   while (index < tokens.length) {
-    const parsed = parseStaticExpression(tokens, index);
+    const parsed = parseStaticExpression(tokens, index, dsl);
     if (parsed === null) {
       return null;
     }
@@ -1398,10 +1664,11 @@ function parseStaticExpressionList(tokens: readonly GradleToken[]): readonly Sta
 
 function parseStaticExpression(
   tokens: readonly GradleToken[],
-  start: number
+  start: number,
+  dsl: GradleDsl
 ): { readonly expression: StaticExpression; readonly nextIndex: number } | null {
   const token = tokens[start];
-  if (token?.kind === 'string' && !token.interpolated) {
+  if (token?.kind === 'string' && !token.interpolated && token.quote === quoteForDsl(dsl)) {
     return { expression: { kind: 'string', value: token.value }, nextIndex: start + 1 };
   }
   if (token?.kind !== 'identifier') {
@@ -1412,7 +1679,7 @@ function parseStaticExpression(
     if (close === null) {
       return null;
     }
-    const args = parseStaticExpressionList(tokens.slice(start + 2, close));
+    const args = parseStaticExpressionList(tokens.slice(start + 2, close), dsl);
     if (args === null) {
       return null;
     }
@@ -1423,6 +1690,10 @@ function parseStaticExpression(
     return null;
   }
   return { expression: { kind: 'alias', value: dotted.value }, nextIndex: dotted.nextIndex };
+}
+
+function quoteForDsl(dsl: GradleDsl): '"' | "'" {
+  return dsl === 'kts' ? '"' : "'";
 }
 
 function parseDottedIdentifier(tokens: readonly GradleToken[]): string | null {
@@ -2149,6 +2420,7 @@ function freezeBenchmarkBuild(value: PerformanceBenchmarkBuildInspection): Perfo
 function freezeAccepted(value: AcceptedPerformanceGradleInspection): AcceptedPerformanceGradleInspection {
   return Object.freeze({
     ...value,
+    rootPluginAliases: freezeArray(value.rootPluginAliases),
     ownershipMarkers: Object.freeze({ ...value.ownershipMarkers }),
     includedModules: freezeArray(value.includedModules),
     moduleDirectories: freezeArray(value.moduleDirectories),

@@ -7,14 +7,18 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  symlinkSync,
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { inspectPerformanceProject } from '../src/performance/projectInspection.js';
-import { planPerformanceSetup } from '../src/performance/setupPlan.js';
+import {
+  consumePerformanceSetupPlan,
+  planPerformanceSetup,
+  type PerformanceSetupManualPlan,
+  type PerformanceSetupPlan
+} from '../src/performance/setupPlan.js';
 import { applyPerformanceSetup } from '../src/performance/setupTransaction.js';
 
 const temporaryDirectories: string[] = [];
@@ -89,191 +93,132 @@ function tree(root: string): readonly string[] {
   return entries;
 }
 
-function tokenFor(root: string, now?: () => number): string {
-  const result = planPerformanceSetup({ cwd: root, configuration: configuration() }, now === undefined ? undefined : { now, tokenTtlMs: 10 });
-  expect(result.status).toBe('ready');
-  if (result.status !== 'ready') {
-    throw new Error(result.reason);
+function manualPreview(root: string): PerformanceSetupManualPlan {
+  const planned = planPerformanceSetup({ cwd: root, configuration: configuration() });
+  expect(planned.status).toBe('manual_required');
+  if (planned.status !== 'manual_required') {
+    throw new Error(planned.status === 'blocked' ? planned.reason : 'expected manual-only preview');
   }
-  return result.plan.confirmationToken;
+  return planned.plan;
+}
+
+function applyManualGradlePreviewWithoutConfig(root: string): void {
+  const plan = manualPreview(root);
+  const configRoot = join(root, '.android-performance');
+  for (const change of plan.changes.filter((candidate) => candidate.operation === 'patchFile')) {
+    writeFileSync(change.path, change.after, 'utf8');
+  }
+  for (const change of plan.changes
+    .filter((candidate) => candidate.operation === 'createDirectory' && !candidate.path.startsWith(configRoot))
+    .sort((left, right) => left.path.split(sep).length - right.path.split(sep).length)) {
+    mkdirSync(change.path, { recursive: true });
+  }
+  for (const change of plan.changes.filter((candidate) => candidate.operation === 'createFile' && !candidate.path.startsWith(configRoot))) {
+    writeFileSync(change.path, change.after, 'utf8');
+  }
+}
+
+function configurationOnlyPlan(root: string): PerformanceSetupPlan {
+  applyManualGradlePreviewWithoutConfig(root);
+  expect(inspectPerformanceProject({ cwd: root })).toMatchObject({ status: 'needs_setup', setup: { state: 'recognized' }, configuration: { state: 'missing' } });
+  const planned = planPerformanceSetup({ cwd: root, configuration: configuration() });
+  expect(planned.status).toBe('ready');
+  if (planned.status !== 'ready') {
+    throw new Error(planned.status === 'blocked' ? planned.reason : 'expected create-only ready plan');
+  }
+  expect(planned.plan.changes.every((change) => change.operation !== 'patchFile')).toBe(true);
+  return planned.plan;
 }
 
 describe('performance setup transaction', () => {
-  it('requires the exact issued confirmation token and performs no write without it', () => {
+  it('returns a manual-only plan without a usable token and never writes the pristine fixture', () => {
     const root = fixture();
-    const token = tokenFor(root);
     const before = tree(root);
+    const planned = planPerformanceSetup({ cwd: root, configuration: configuration() });
 
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: `${token}wrong` });
-
-    expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_CONFIRMATION_EXPIRED' });
+    expect(planned).toMatchObject({ status: 'manual_required', classification: 'PERFORMANCE_SETUP_CONFLICT' });
+    if (planned.status !== 'manual_required') {
+      throw new Error(planned.status === 'blocked' ? planned.reason : 'expected manual-only plan');
+    }
+    expect('confirmationToken' in planned.plan).toBe(false);
+    expect(consumePerformanceSetupPlan({ cwd: root, confirmationToken: planned.plan.digest })).toMatchObject({
+      status: 'blocked',
+      classification: 'PERFORMANCE_CONFIRMATION_EXPIRED'
+    });
+    expect(applyPerformanceSetup({ cwd: root, confirmationToken: 'manual-preview-has-no-token' })).toMatchObject({ status: 'blocked' });
     expect(tree(root)).toEqual(before);
   });
 
-  it('applies only the planned setup paths and leaves a strict recognized benchmark chain', () => {
+  it('uses a normal confirmation only for a recognized manual setup that needs the missing config file', () => {
     const root = fixture();
+    const plan = configurationOnlyPlan(root);
     const before = tree(root);
-    const token = tokenFor(root);
 
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: token });
+    const result = applyPerformanceSetup({ cwd: root, confirmationToken: plan.confirmationToken });
 
     expect(result).toMatchObject({ status: 'applied', paths: expect.any(Array) });
-    if (result.status !== 'applied') {
-      throw new Error(result.reason);
-    }
-    expect(result.paths).toEqual([...result.paths].sort());
+    expect(readFileSync(join(root, '.android-performance', 'config.json'), 'utf8')).toContain('"schemaVersion": 1');
     expect(tree(root)).not.toEqual(before);
-    expect(readFileSync(join(root, 'gradle/libs.versions.toml'), 'utf8')).not.toContain('baselineprofile');
-    expect(readFileSync(join(root, 'gradle/wrapper/gradle-wrapper.properties'), 'utf8')).toContain('gradle-9.1.0');
-    expect(readFileSync(join(root, 'app/build.gradle.kts'), 'utf8')).toContain('androidx.profileinstaller:profileinstaller:1.4.1');
-    expect(readFileSync(join(root, 'performance-benchmark/build.gradle.kts'), 'utf8')).toContain('targetProjectPath = ":app"');
-    expect(inspectPerformanceProject({ cwd: root })).toMatchObject({ status: 'recognized', setup: { ownership: 'plugin_owned' } });
-    expect(applyPerformanceSetup({ cwd: root, confirmationToken: token })).toMatchObject({ status: 'blocked' });
+    expect(inspectPerformanceProject({ cwd: root })).toMatchObject({ status: 'recognized', setup: { state: 'recognized' }, configuration: { state: 'valid' } });
   });
 
-  it('consumes an expired token without touching the project', () => {
+  it('blocks an O_EXCL configuration collision without changing the user-created file', () => {
     const root = fixture();
-    let now = 1_000;
-    const token = tokenFor(root, () => now);
-    const before = tree(root);
-    now += 11;
-
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: token }, { now: () => now });
-
-    expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_CONFIRMATION_EXPIRED' });
-    expect(tree(root)).toEqual(before);
-  });
-
-  it('binds the token to its canonical CWD and consumes a mismatched confirmation without writes', () => {
-    const root = fixture();
-    const other = fixture();
-    const token = tokenFor(root);
-    const beforeRoot = tree(root);
-    const beforeOther = tree(other);
-
-    const result = applyPerformanceSetup({ cwd: other, confirmationToken: token });
-
-    expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_SETUP_CONFLICT' });
-    expect(tree(root)).toEqual(beforeRoot);
-    expect(tree(other)).toEqual(beforeOther);
-    expect(applyPerformanceSetup({ cwd: root, confirmationToken: token })).toMatchObject({ status: 'blocked' });
-  });
-
-  it('detects a stale source snapshot before the first write and preserves every source byte', () => {
-    const root = fixture();
-    const token = tokenFor(root);
-    writeFileSync(join(root, 'app/build.gradle.kts'), `${readFileSync(join(root, 'app/build.gradle.kts'), 'utf8')}\n// concurrent edit\n`);
-    const before = tree(root);
-
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: token });
-
-    expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_SETUP_CONFLICT' });
-    expect(tree(root)).toEqual(before);
-  });
-
-  it('blocks a post-plan configuration collision before any source mutation', () => {
-    const root = fixture();
-    const token = tokenFor(root);
+    const plan = configurationOnlyPlan(root);
+    const configPath = join(root, '.android-performance', 'config.json');
     write(root, '.android-performance/config.json', '{"user":"owned"}\n');
     const before = tree(root);
 
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: token });
+    const result = applyPerformanceSetup({ cwd: root, confirmationToken: plan.confirmationToken });
 
     expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_SETUP_CONFLICT' });
-    expect(tree(root)).toEqual(before);
-    expect(readFileSync(join(root, 'app/build.gradle.kts'), 'utf8')).not.toContain('androidx.baselineprofile');
-  });
-
-  it.runIf(process.platform !== 'win32')('rejects a target-file symlink substitution without following or changing its target', () => {
-    const root = fixture();
-    const outside = temporaryDirectory();
-    const token = tokenFor(root);
-    const targetBuild = join(root, 'app', 'build.gradle.kts');
-    const moved = join(root, 'app', 'moved.gradle.kts');
-    const external = join(outside, 'external.gradle.kts');
-    writeFileSync(external, 'external untouched');
-    renameSync(targetBuild, moved);
-    symlinkSync(external, targetBuild);
-    const before = tree(root);
-
-    const result = applyPerformanceSetup({ cwd: root, confirmationToken: token });
-
-    expect(result).toMatchObject({ status: 'blocked' });
-    expect(readFileSync(external, 'utf8')).toBe('external untouched');
+    expect(readFileSync(configPath, 'utf8')).toBe('{"user":"owned"}\n');
     expect(tree(root)).toEqual(before);
   });
 
-  it('rolls back only its own unchanged postimages after a later promotion failure', () => {
+  it('revalidates an O_EXCL postimage before success and preserves a later user replacement', () => {
     const root = fixture();
-    const token = tokenFor(root);
-    const before = tree(root);
+    const plan = configurationOnlyPlan(root);
+    const configPath = join(root, '.android-performance', 'config.json');
+    const replacementPath = join(root, 'user-config-replacement.json');
 
     const result = applyPerformanceSetup(
-      { cwd: root, confirmationToken: token },
+      { cwd: root, confirmationToken: plan.confirmationToken },
       {
-        beforePromotion: (path) => {
-          if (path.endsWith('settings.gradle.kts')) {
-            throw new Error('injected promotion failure');
-          }
-        }
-      }
-    );
-
-    expect(result).toMatchObject({ status: 'failed' });
-    expect(tree(root)).toEqual(before);
-  });
-
-  it('preserves a generated file whose postimage changed before rollback instead of deleting user data', () => {
-    const root = fixture();
-    const token = tokenFor(root);
-    const externallyChanged = join(
-      root,
-      'performance-benchmark',
-      'src',
-      'main',
-      'assets',
-      'androidbuildmcp-performance-config.json'
-    );
-
-    const result = applyPerformanceSetup(
-      { cwd: root, confirmationToken: token },
-      {
-        beforePromotion: (path) => {
-          if (path.endsWith('settings.gradle.kts')) {
-            writeFileSync(externallyChanged, '{"user":"replacement"}\n');
-            throw new Error('injected promotion failure after external replacement');
-          }
-        }
-      }
-    );
-
-    expect(result).toMatchObject({ status: 'failed' });
-    expect(readFileSync(externallyChanged, 'utf8')).toBe('{"user":"replacement"}\n');
-    expect(result.recoveryActions.join('\n')).toContain('Preserved');
-    expect(readFileSync(join(root, 'settings.gradle.kts'), 'utf8')).not.toContain('performance-benchmark');
-    expect(readFileSync(join(root, 'build.gradle.kts'), 'utf8')).not.toContain('androidx.baselineprofile');
-  });
-
-  it('rejects a project-root replacement even if a later descendant could be moved intact', () => {
-    const root = fixture();
-    const holding = temporaryDirectory();
-    const movedRoot = join(holding, 'moved-project');
-    const token = tokenFor(root);
-
-    const result = applyPerformanceSetup(
-      { cwd: root, confirmationToken: token },
-      {
-        beforePromotion: (path) => {
-          if (path.endsWith('app/build.gradle.kts')) {
-            renameSync(root, movedRoot);
-            mkdirSync(root);
+        afterCreate: (path) => {
+          if (path === configPath) {
+            writeFileSync(replacementPath, '{"user":"replacement"}\n');
+            renameSync(replacementPath, configPath);
           }
         }
       }
     );
 
     expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_SETUP_CONFLICT' });
-    expect(readFileSync(join(movedRoot, 'app/build.gradle.kts'), 'utf8')).not.toContain('androidx.baselineprofile');
+    expect(readFileSync(configPath, 'utf8')).toBe('{"user":"replacement"}\n');
     expect(result.recoveryActions.join('\n')).toContain('Preserved');
+  });
+
+  it('blocks a replaced invocation-owned directory before the next create without following it', () => {
+    const root = fixture();
+    const plan = configurationOnlyPlan(root);
+    const configDirectory = join(root, '.android-performance');
+    const movedDirectory = join(root, 'moved-config-directory');
+
+    const result = applyPerformanceSetup(
+      { cwd: root, confirmationToken: plan.confirmationToken },
+      {
+        beforeCreate: () => {
+          renameSync(configDirectory, movedDirectory);
+          mkdirSync(configDirectory);
+          writeFileSync(join(configDirectory, 'config.json'), '{"user":"directory replacement"}\n');
+        }
+      }
+    );
+
+    expect(result).toMatchObject({ status: 'blocked', classification: 'PERFORMANCE_SETUP_CONFLICT' });
+    expect(readFileSync(join(configDirectory, 'config.json'), 'utf8')).toBe('{"user":"directory replacement"}\n');
+    expect(lstatSync(movedDirectory).isDirectory()).toBe(true);
+    expect(readdirSync(movedDirectory)).toEqual([]);
   });
 });

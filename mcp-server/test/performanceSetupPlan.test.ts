@@ -13,8 +13,9 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  consumePerformanceSetupPlan,
   planPerformanceSetup,
-  type PerformanceSetupPlan
+  type PerformanceSetupManualPlan
 } from '../src/performance/setupPlan.js';
 
 const temporaryDirectories: string[] = [];
@@ -148,10 +149,10 @@ function tree(root: string): readonly string[] {
   return entries;
 }
 
-function readyPlan(value: ReturnType<typeof planPerformanceSetup>): PerformanceSetupPlan {
-  expect(value.status).toBe('ready');
-  if (value.status !== 'ready') {
-    throw new Error(value.reason);
+function manualPlan(value: ReturnType<typeof planPerformanceSetup>): PerformanceSetupManualPlan {
+  expect(value.status).toBe('manual_required');
+  if (value.status !== 'manual_required') {
+    throw new Error(value.status === 'blocked' ? value.reason : 'expected a manual-only plan');
   }
   return value.plan;
 }
@@ -161,14 +162,14 @@ describe('performance setup planning', () => {
     const root = fixture();
     const before = tree(root);
 
-    const plan = readyPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }));
+    const plan = manualPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }));
 
     expect(tree(root)).toEqual(before);
     expect(plan).toMatchObject({
       cwd: resolve(root),
       digest: expect.stringMatching(/^[a-f0-9]{64}$/),
-      confirmationToken: expect.stringMatching(/^[A-Za-z0-9_-]{32,}$/),
-      expiresAt: expect.any(Number),
+      automaticApply: 'unavailable',
+      automaticApplyReason: expect.stringMatching(/conditional|existing|overwrite/i),
       compatibility: {
         gradleVersion: '9.1.0',
         agpVersion: '9.0.1',
@@ -204,24 +205,54 @@ describe('performance setup planning', () => {
     }
     expect(benchmarkBuild.after).toContain('id("com.android.test")');
     expect(benchmarkBuild.after).toContain('id("androidx.baselineprofile")');
-    expect(benchmarkBuild.after).not.toContain('version');
+    expect(benchmarkBuild.after).not.toContain('id("com.android.test") version');
+    expect(benchmarkBuild.after).not.toContain('id("androidx.baselineprofile") version');
     expect(benchmarkBuild.after).toContain('targetProjectPath = ":app"');
+    expect(benchmarkBuild.after).toContain('namespace = "androidbuildmcp.performance"');
+    expect(benchmarkBuild.after).toContain('compileSdk {');
+    expect(benchmarkBuild.after).toContain('version = release(36) {');
+    expect(benchmarkBuild.after).toContain('minorApiLevel = 1');
     expect(plan.changes.find((change) => change.path.endsWith('app/build.gradle.kts'))?.after).toContain(
       'androidx.profileinstaller:profileinstaller:1.4.1'
     );
+  });
+
+  it('returns an exact manual-only preview with no confirmation token when setup needs existing-file patches', () => {
+    const root = fixture();
+    const before = tree(root);
+
+    const result = planPerformanceSetup({ cwd: root, configuration: configuration() });
+
+    expect(result).toMatchObject({ status: 'manual_required', classification: 'PERFORMANCE_SETUP_CONFLICT' });
+    if (result.status !== 'manual_required') {
+      throw new Error(result.status === 'blocked' ? result.reason : 'expected a manual-only setup preview');
+    }
+    expect(result.plan.changes.filter((change) => change.operation === 'patchFile')).toHaveLength(3);
+    expect(result.plan).toMatchObject({
+      automaticApply: 'unavailable',
+      automaticApplyReason: expect.stringMatching(/existing|conditional|overwrite/i)
+    });
+    expect('confirmationToken' in result.plan).toBe(false);
+    expect('expiresAt' in result.plan).toBe(false);
+    expect(tree(root)).toEqual(before);
   });
 
   it('renders the matching closed Groovy setup without modifying a catalog or wrapper', () => {
     const root = fixture('groovy');
     const wrapperBefore = readFileSync(join(root, 'gradle/wrapper/gradle-wrapper.properties'), 'utf8');
 
-    const plan = readyPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }));
+    const plan = manualPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }));
 
     expect(plan.paths).toContain(join(root, 'performance-benchmark', 'build.gradle'));
     expect(plan.paths).not.toContain(join(root, 'gradle/libs.versions.toml'));
     const rootBuild = plan.changes.find((change) => change.path === join(root, 'build.gradle'));
     expect(rootBuild?.after).toContain("id 'com.android.test' version '1.5.0-alpha07' apply false");
     expect(rootBuild?.after).toContain("id 'androidx.baselineprofile' version '1.5.0-alpha07' apply false");
+    const benchmarkBuild = plan.changes.find((change) => change.path.endsWith('performance-benchmark/build.gradle'));
+    expect(benchmarkBuild?.after).toContain("namespace 'androidbuildmcp.performance'");
+    expect(benchmarkBuild?.after).toContain('compileSdk {');
+    expect(benchmarkBuild?.after).toContain('version = release(36) {');
+    expect(benchmarkBuild?.after).toContain('minorApiLevel = 1');
     expect(readFileSync(join(root, 'gradle/wrapper/gradle-wrapper.properties'), 'utf8')).toBe(wrapperBefore);
   });
 
@@ -235,17 +266,21 @@ describe('performance setup planning', () => {
     expect(tree(root)).toEqual(before);
   });
 
-  it('uses random single-use token material while canonical digests bind the reviewed plan content', () => {
+  it('keeps manual review digests deterministic without issuing a pending confirmation token', () => {
     const root = fixture();
-    const first = readyPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }, { now: () => 1_000 }));
-    const second = readyPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }, { now: () => 1_000 }));
-    const changed = readyPlan(
+    const first = manualPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }, { now: () => 1_000 }));
+    const second = manualPlan(planPerformanceSetup({ cwd: root, configuration: configuration() }, { now: () => 1_000 }));
+    const changed = manualPlan(
       planPerformanceSetup({ cwd: root, configuration: configuration(':app', 'com.example.changed') }, { now: () => 1_000 })
     );
 
-    expect(first.confirmationToken).not.toBe(second.confirmationToken);
     expect(first.digest).toBe(second.digest);
     expect(changed.digest).not.toBe(first.digest);
+    expect('confirmationToken' in first).toBe(false);
+    expect(consumePerformanceSetupPlan({ cwd: root, confirmationToken: first.digest })).toMatchObject({
+      status: 'blocked',
+      classification: 'PERFORMANCE_CONFIRMATION_EXPIRED'
+    });
   });
 
   it('refuses marker collisions, any pre-existing config, module, or partial chain without writes', () => {
@@ -263,8 +298,61 @@ describe('performance setup planning', () => {
       '}',
       'dependencies { implementation(libs.androidx.activity.compose) }'
     ].join('\n'));
+    const alternateTestPluginRoot = fixture();
+    write(alternateTestPluginRoot, 'build.gradle.kts', [
+      'plugins {',
+      '  alias(libs.plugins.android.application) apply false',
+      '  id("com.android.test") version "1.4.0" apply false',
+      '}'
+    ].join('\n'));
+    const alternateBaselinePluginRoot = fixture();
+    write(alternateBaselinePluginRoot, 'build.gradle.kts', [
+      'plugins {',
+      '  alias(libs.plugins.android.application) apply false',
+      '  id("androidx.baselineprofile") version "1.4.0" apply false',
+      '}'
+    ].join('\n'));
+    const catalogAliasPluginRoot = fixture();
+    write(catalogAliasPluginRoot, 'gradle/libs.versions.toml', [
+      '[versions]',
+      'agp = "9.0.1"',
+      '',
+      '[plugins]',
+      'android-application = { id = "com.android.application", version.ref = "agp" }',
+      'benchmark-helper = { id = "com.android.test", version = "1.4.0" }'
+    ].join('\n'));
+    write(catalogAliasPluginRoot, 'build.gradle.kts', [
+      'plugins {',
+      '  alias(libs.plugins.android.application) apply false',
+      '  alias(libs.plugins.benchmark.helper) apply false',
+      '}'
+    ].join('\n'));
+    const catalogAliasBaselinePluginRoot = fixture();
+    write(catalogAliasBaselinePluginRoot, 'gradle/libs.versions.toml', [
+      '[versions]',
+      'agp = "9.0.1"',
+      '',
+      '[plugins]',
+      'android-application = { id = "com.android.application", version.ref = "agp" }',
+      'profile-helper = { id = "androidx.baselineprofile", version = "1.4.0" }'
+    ].join('\n'));
+    write(catalogAliasBaselinePluginRoot, 'build.gradle.kts', [
+      'plugins {',
+      '  alias(libs.plugins.android.application) apply false',
+      '  alias(libs.plugins.profile.helper) apply false',
+      '}'
+    ].join('\n'));
 
-    for (const root of [markerRoot, configRoot, moduleRoot, partialRoot]) {
+    for (const root of [
+      markerRoot,
+      configRoot,
+      moduleRoot,
+      partialRoot,
+      alternateTestPluginRoot,
+      alternateBaselinePluginRoot,
+      catalogAliasPluginRoot,
+      catalogAliasBaselinePluginRoot
+    ]) {
       const before = tree(root);
       const result = planPerformanceSetup({ cwd: root, configuration: configuration() });
       expect(result).toMatchObject({ status: 'blocked', classification: expect.any(String) });

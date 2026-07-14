@@ -25,6 +25,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 import {
+  inspectPerformanceBenchmarkBuild,
   inspectPerformanceGradle,
   readPerformancePathText,
   scanStaticGradleBlocks,
@@ -682,5 +683,82 @@ describe('strict performance Gradle project inspection', () => {
     const result = inspectPerformanceGradle({ cwd: root });
 
     expect(result).toMatchObject({ state: 'rejected', code: 'SETTINGS_GRAMMAR_UNSUPPORTED' });
+  });
+
+  it('recognizes only the closed generated AGP 9 benchmark android blocks', () => {
+    const ktsRoot = temporaryDirectory();
+    const groovyRoot = temporaryDirectory();
+    const ktsDirectory = join(ktsRoot, 'performance-benchmark');
+    const groovyDirectory = join(groovyRoot, 'performance-benchmark');
+    const ktsBuild = [
+      'plugins {',
+      '  id("com.android.test")',
+      '  id("androidx.baselineprofile")',
+      '}',
+      '',
+      'android {',
+      '  namespace = "androidbuildmcp.performance"',
+      '  compileSdk {',
+      '    version = release(36) {',
+      '      minorApiLevel = 1',
+      '    }',
+      '  }',
+      '  targetProjectPath = ":app"',
+      '}',
+      '',
+      'dependencies {',
+      '  implementation("androidx.benchmark:benchmark-macro-junit4:1.5.0-alpha07")',
+      '}'
+    ].join('\n');
+    const groovyBuild = [
+      'plugins {',
+      "  id 'com.android.test'",
+      "  id 'androidx.baselineprofile'",
+      '}',
+      '',
+      'android {',
+      "  namespace 'androidbuildmcp.performance'",
+      '  compileSdk {',
+      '    version = release(36) {',
+      '      minorApiLevel = 1',
+      '    }',
+      '  }',
+      "  targetProjectPath ':app'",
+      '}',
+      '',
+      'dependencies {',
+      "  implementation 'androidx.benchmark:benchmark-macro-junit4:1.5.0-alpha07'",
+      '}'
+    ].join('\n');
+    write(ktsRoot, 'performance-benchmark/build.gradle.kts', ktsBuild);
+    write(groovyRoot, 'performance-benchmark/build.gradle', groovyBuild);
+
+    expect(inspectPerformanceBenchmarkBuild(ktsRoot, ktsDirectory)).toMatchObject({ targetProjectPath: ':app' });
+    expect(inspectPerformanceBenchmarkBuild(groovyRoot, groovyDirectory)).toMatchObject({ targetProjectPath: ':app' });
+
+    const invalidKtsBuilds = [
+      ktsBuild.replace('androidbuildmcp.performance', 'com.example.wrong'),
+      ktsBuild.replace('  namespace = "androidbuildmcp.performance"\n', ''),
+      ktsBuild.replace('  namespace = "androidbuildmcp.performance"', "  namespace 'androidbuildmcp.performance'"),
+      ktsBuild.replace('minorApiLevel = 1', 'minorApiLevel = 2'),
+      ktsBuild.replace('  compileSdk {\n    version = release(36) {\n      minorApiLevel = 1\n    }\n  }\n', ''),
+      ktsBuild.replace('  targetProjectPath = ":app"', '  minSdk = 23\n  targetProjectPath = ":app"'),
+      ktsBuild.replace('  targetProjectPath = ":app"', "  targetProjectPath ':app'"),
+      ktsBuild.replace('  targetProjectPath = ":app"', '  targetProjectPath = targetModule'),
+      ktsBuild.replace('release(36)', 'release(compileSdkRelease)')
+    ];
+    for (const invalid of invalidKtsBuilds) {
+      write(ktsRoot, 'performance-benchmark/build.gradle.kts', invalid);
+      expect(inspectPerformanceBenchmarkBuild(ktsRoot, ktsDirectory)).toMatchObject({ targetProjectPath: null });
+    }
+
+    const invalidGroovyBuilds = [
+      groovyBuild.replace("  namespace 'androidbuildmcp.performance'", '  namespace = "androidbuildmcp.performance"'),
+      groovyBuild.replace("  targetProjectPath ':app'", '  targetProjectPath = ":app"')
+    ];
+    for (const invalid of invalidGroovyBuilds) {
+      write(groovyRoot, 'performance-benchmark/build.gradle', invalid);
+      expect(inspectPerformanceBenchmarkBuild(groovyRoot, groovyDirectory)).toMatchObject({ targetProjectPath: null });
+    }
   });
 });

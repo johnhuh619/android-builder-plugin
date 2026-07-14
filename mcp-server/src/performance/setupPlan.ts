@@ -21,6 +21,10 @@ const CONFIG_FILE = 'config.json';
 const BENCHMARK_DIRECTORY = 'performance-benchmark';
 const DEFAULT_TOKEN_TTL_MS = 5 * 60 * 1000;
 const MAX_TOKEN_TTL_MS = 30 * 60 * 1000;
+// These values intentionally mirror the sole scaffold compatibility row.
+const BENCHMARK_NAMESPACE = 'androidbuildmcp.performance';
+const SUPPORTED_COMPILE_SDK_RELEASE = 36;
+const SUPPORTED_COMPILE_SDK_MINOR_API = 1;
 
 export interface PlanPerformanceSetupInput {
   readonly cwd: string;
@@ -59,7 +63,7 @@ export type PerformanceSetupChange =
       readonly after: null;
     };
 
-export interface PerformanceSetupPlan {
+export interface PerformanceSetupReview {
   readonly version: 1;
   readonly cwd: string;
   readonly compatibility: {
@@ -76,8 +80,21 @@ export interface PerformanceSetupPlan {
   /** Every unchanged inspection input that must still match at confirmation time. */
   readonly snapshots: readonly PerformancePathSnapshot[];
   readonly digest: string;
+}
+
+export interface PerformanceSetupPlan extends PerformanceSetupReview {
   readonly expiresAt: number;
   readonly confirmationToken: string;
+}
+
+/**
+ * Exact before/after review material for a setup that cannot safely be
+ * auto-applied. There is deliberately no confirmation token: a caller must
+ * perform the shown existing-file patches through a trusted/manual workflow.
+ */
+export interface PerformanceSetupManualPlan extends PerformanceSetupReview {
+  readonly automaticApply: 'unavailable';
+  readonly automaticApplyReason: string;
 }
 
 export interface PerformanceSetupPlanReady {
@@ -95,7 +112,15 @@ export interface PerformanceSetupPlanBlocked {
   readonly nextActions: readonly string[];
 }
 
-export type PlanPerformanceSetupResult = PerformanceSetupPlanReady | PerformanceSetupPlanBlocked;
+export interface PerformanceSetupPlanManualRequired {
+  readonly status: 'manual_required';
+  readonly classification: 'PERFORMANCE_SETUP_CONFLICT';
+  readonly reason: string;
+  readonly plan: PerformanceSetupManualPlan;
+  readonly nextActions: readonly string[];
+}
+
+export type PlanPerformanceSetupResult = PerformanceSetupPlanReady | PerformanceSetupPlanManualRequired | PerformanceSetupPlanBlocked;
 
 export interface ConsumePerformanceSetupPlanInput {
   readonly cwd: string;
@@ -154,14 +179,6 @@ export function planPerformanceSetup(
       ['Use the manual performance setup route for this project.']
     );
   }
-  if (inspected.setup.state !== 'absent' || inspected.configuration.state !== 'missing') {
-    return blocked(
-      'PERFORMANCE_SETUP_CONFLICT',
-      'Automatic setup requires a pristine project with no benchmark module, setup markers, or performance configuration.',
-      ['Preserve the existing setup and resolve ownership manually before requesting a new plan.']
-    );
-  }
-
   const parsedConfiguration = parsePlannedConfiguration(input.configuration, inspected.gradle.target.projectPath);
   if (parsedConfiguration === null) {
     return blocked(
@@ -171,15 +188,47 @@ export function planPerformanceSetup(
     );
   }
 
+  if (inspected.setup.state === 'recognized' && inspected.configuration.state === 'missing') {
+    try {
+      return readyPlan(buildConfigurationOnlyPlan(projectRoot, inspected.gradle, parsedConfiguration, now, dependencies.tokenTtlMs));
+    } catch (error: unknown) {
+      return blocked(
+        'PERFORMANCE_SETUP_CONFLICT',
+        `The project changed or became unsafe while its configuration-only plan was being prepared: ${safeErrorCode(error)}.`,
+        ['Reinspect the project and request a new setup plan.']
+      );
+    }
+  }
+  if (inspected.setup.state !== 'absent' || inspected.configuration.state !== 'missing') {
+    return blocked(
+      'PERFORMANCE_SETUP_CONFLICT',
+      'Automatic setup requires either a pristine project or a recognized benchmark chain with only its missing versioned configuration.',
+      ['Preserve the existing setup and resolve ownership manually before requesting a new plan.']
+    );
+  }
+  if (hasRootPerformancePluginDeclaration(inspected.gradle.rootBuild.plugins, inspected.gradle.rootPluginAliases)) {
+    return blocked(
+      'PERFORMANCE_SETUP_CONFLICT',
+      'The root plugins block already declares, resolves to, or cannot safely resolve com.android.test/androidx.baselineprofile ownership, so automatic setup cannot safely take ownership of either declaration.',
+      ['Keep the existing root plugin ownership and complete the reviewed performance setup manually.']
+    );
+  }
+
   try {
     const plan = buildPlan(projectRoot, inspected.gradle, parsedConfiguration, now, dependencies.tokenTtlMs);
-    pendingPlans.set(plan.confirmationToken, Object.freeze({
-      cwd: plan.cwd,
-      digest: plan.digest,
-      expiresAt: plan.expiresAt,
-      plan
-    }));
-    return Object.freeze({ status: 'ready' as const, plan });
+    if (plan.changes.some((change) => change.operation === 'patchFile')) {
+      return Object.freeze({
+        status: 'manual_required' as const,
+        classification: 'PERFORMANCE_SETUP_CONFLICT' as const,
+        reason: 'Automatic setup cannot safely rewrite existing files because this runtime has no inode-conditional final-leaf compare-and-swap.',
+        plan: manualOnlyPlan(plan),
+        nextActions: Object.freeze([
+          'Review the exact before/after patches in this plan and apply the existing-file changes manually through a trusted workflow.',
+          'Request a fresh plan before any later automatic create-only operation.'
+        ])
+      });
+    }
+    return readyPlan(plan);
   } catch (error: unknown) {
     return blocked(
       'PERFORMANCE_SETUP_CONFLICT',
@@ -187,6 +236,16 @@ export function planPerformanceSetup(
       ['Reinspect the project and request a new setup plan.']
     );
   }
+}
+
+function readyPlan(plan: PerformanceSetupPlan): PerformanceSetupPlanReady {
+  pendingPlans.set(plan.confirmationToken, Object.freeze({
+    cwd: plan.cwd,
+    digest: plan.digest,
+    expiresAt: plan.expiresAt,
+    plan
+  }));
+  return Object.freeze({ status: 'ready' as const, plan });
 }
 
 /**
@@ -310,6 +369,49 @@ function buildPlan(
     snapshotPerformanceSetupPath(root, dirname(configDirectory)),
     snapshotPerformanceSetupPath(root, dirname(benchmarkDirectory))
   ]);
+  return finalizePlan(root, gradle.target.projectPath, changes, snapshots, now, requestedTtlMs);
+}
+
+function buildConfigurationOnlyPlan(
+  root: string,
+  gradle: Extract<ReturnType<typeof inspectPerformanceProject>['gradle'], { readonly state: 'accepted' }>,
+  configuration: PerformanceConfig,
+  now: () => number,
+  requestedTtlMs: number | undefined
+): PerformanceSetupPlan {
+  const configDirectory = join(root, CONFIG_DIRECTORY);
+  const configPath = join(configDirectory, CONFIG_FILE);
+  const directorySnapshot = snapshotPerformanceSetupPath(root, configDirectory);
+  const configSnapshot = requireMissingSnapshot(snapshotPerformanceSetupPath(root, configPath));
+  const changes: PerformanceSetupChange[] = [];
+  if (!directorySnapshot.exists) {
+    changes.push(directoryChange(configDirectory, 'Create the dedicated versioned performance configuration directory.', directorySnapshot));
+  } else if (directorySnapshot.kind !== 'directory') {
+    throw new Error('SETUP_PATH_ALREADY_EXISTS');
+  }
+  changes.push(fileChange(
+    configPath,
+    'Create the reviewed versioned performance configuration without changing the recognized benchmark chain.',
+    configSnapshot,
+    renderConfiguration(configuration)
+  ));
+  const snapshots = uniqueSnapshots([
+    ...gradle.snapshots,
+    directorySnapshot,
+    configSnapshot,
+    snapshotPerformanceSetupPath(root, dirname(configDirectory))
+  ]);
+  return finalizePlan(root, gradle.target.projectPath, changes, snapshots, now, requestedTtlMs);
+}
+
+function finalizePlan(
+  root: string,
+  targetModule: string,
+  changes: readonly PerformanceSetupChange[],
+  snapshots: readonly PerformancePathSnapshot[],
+  now: () => number,
+  requestedTtlMs: number | undefined
+): PerformanceSetupPlan {
   const orderedChanges = [...changes].sort((left, right) => compareStrings(left.path, right.path));
   const paths = orderedChanges.map((change) => change.path);
   const expiresAt = checkedExpiry(now, requestedTtlMs);
@@ -324,7 +426,7 @@ function buildPlan(
   const digestPayload = {
     version: 1,
     cwd: root,
-    targetModule: gradle.target.projectPath,
+    targetModule,
     compatibility,
     expiresAt,
     paths,
@@ -337,7 +439,7 @@ function buildPlan(
     version: 1 as const,
     cwd: root,
     compatibility,
-    targetModule: gradle.target.projectPath,
+    targetModule,
     paths,
     changes: orderedChanges,
     snapshots,
@@ -385,7 +487,7 @@ function patchRootPlugins(source: string, dsl: 'kts' | 'groovy'): string {
         "  id 'com.android.test' version '1.5.0-alpha07' apply false",
         "  id 'androidx.baselineprofile' version '1.5.0-alpha07' apply false"
       ];
-  return insertIntoExactlyOneBlock(source, 'plugins', declarations.join(newline), newline);
+  return insertIntoExactlyOneBlock(source, 'plugins', declarations.join(newline), newline, dsl);
 }
 
 function patchTargetBuild(source: string, dsl: 'kts' | 'groovy'): string {
@@ -405,15 +507,26 @@ function patchTargetBuild(source: string, dsl: 'kts' | 'groovy'): string {
   return insertIntoNamedBlocks(source, new Map([
     ['plugins', plugin],
     ['dependencies', dependencies]
-  ]), newline);
+  ]), newline, dsl);
 }
 
-function insertIntoExactlyOneBlock(source: string, name: 'plugins' | 'dependencies', contents: string, newline: string): string {
-  return insertIntoNamedBlocks(source, new Map([[name, contents]]), newline);
+function insertIntoExactlyOneBlock(
+  source: string,
+  name: 'plugins' | 'dependencies',
+  contents: string,
+  newline: string,
+  dsl: 'kts' | 'groovy'
+): string {
+  return insertIntoNamedBlocks(source, new Map([[name, contents]]), newline, dsl);
 }
 
-function insertIntoNamedBlocks(source: string, additions: ReadonlyMap<string, string>, newline: string): string {
-  const scanned = scanStaticGradleBlocks(source);
+function insertIntoNamedBlocks(
+  source: string,
+  additions: ReadonlyMap<string, string>,
+  newline: string,
+  dsl: 'kts' | 'groovy'
+): string {
+  const scanned = scanStaticGradleBlocks(source, dsl);
   if (!scanned.ok) {
     throw new Error('STATIC_BLOCK_SCAN_REJECTED');
   }
@@ -446,6 +559,12 @@ function renderBenchmarkBuild(dsl: 'kts' | 'groovy', targetModule: string): stri
       '}',
       '',
       'android {',
+      `  namespace '${BENCHMARK_NAMESPACE}'`,
+      '  compileSdk {',
+      `    version = release(${SUPPORTED_COMPILE_SDK_RELEASE}) {`,
+      `      minorApiLevel = ${SUPPORTED_COMPILE_SDK_MINOR_API}`,
+      '    }',
+      '  }',
       `  targetProjectPath '${targetModule}'`,
       '}',
       '',
@@ -464,6 +583,12 @@ function renderBenchmarkBuild(dsl: 'kts' | 'groovy', targetModule: string): stri
     '}',
     '',
     'android {',
+    `  namespace = "${BENCHMARK_NAMESPACE}"`,
+    '  compileSdk {',
+    `    version = release(${SUPPORTED_COMPILE_SDK_RELEASE}) {`,
+    `      minorApiLevel = ${SUPPORTED_COMPILE_SDK_MINOR_API}`,
+    '    }',
+    '  }',
     `  targetProjectPath = "${targetModule}"`,
     '}',
     '',
@@ -478,11 +603,37 @@ function renderBenchmarkBuild(dsl: 'kts' | 'groovy', targetModule: string): stri
 function renderManifest(applicationId: string): string {
   return [
     `<!-- ${PERFORMANCE_SETUP_MARKER} -->`,
-    '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="androidbuildmcp.performance">',
+    `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="${BENCHMARK_NAMESPACE}">`,
     `  <instrumentation android:name="androidx.test.runner.AndroidJUnitRunner" android:targetPackage="${xmlAttribute(applicationId)}" />`,
     '</manifest>',
     ''
   ].join('\n');
+}
+
+function hasRootPerformancePluginDeclaration(
+  plugins: readonly { readonly id: string | null }[],
+  aliases: readonly { readonly pluginId: string | null }[]
+): boolean {
+  return (
+    plugins.some(
+      (plugin) => plugin.id === 'com.android.test' || plugin.id === 'androidx.baselineprofile'
+    ) ||
+    aliases.some(
+      (alias) =>
+        alias.pluginId === null ||
+        alias.pluginId === 'com.android.test' ||
+        alias.pluginId === 'androidx.baselineprofile'
+    )
+  );
+}
+
+function manualOnlyPlan(plan: PerformanceSetupPlan): PerformanceSetupManualPlan {
+  const { confirmationToken: _confirmationToken, expiresAt: _expiresAt, ...review } = plan;
+  return deepFreeze({
+    ...review,
+    automaticApply: 'unavailable' as const,
+    automaticApplyReason: 'Existing-file patches require an inode-conditional final-leaf compare-and-swap that Node/POSIX does not expose.'
+  });
 }
 
 function renderHarnessAsset(configuration: PerformanceConfig): string {

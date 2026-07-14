@@ -59,6 +59,16 @@ export interface CreatePerformanceSetupDirectoryInput {
   readonly mode?: number;
 }
 
+export interface CreatePerformanceSetupFileInput {
+  readonly root: string;
+  readonly path: string;
+  readonly expected: Extract<PerformancePathSnapshot, { readonly exists: false }>;
+  readonly contents: string;
+  readonly expectedRoot?: ExistingPerformancePathSnapshot;
+  readonly expectedParent: ExistingPerformancePathSnapshot;
+  readonly mode?: number;
+}
+
 export interface RemovePerformanceSetupOwnedFileInput {
   readonly root: string;
   readonly path: string;
@@ -339,30 +349,52 @@ function assertTemporary(payload) {
 function promote(payload) {
   validateName(payload.name, 'target');
   validateName(payload.temporaryName, 'temporary');
-  const staged = assertTemporary(payload);
-  const current = inspectFinalFile(payload.name);
-  assertSameSnapshot(payload.expected, current, 'Target');
-  try {
-    fs.renameSync(payload.temporaryName, payload.name);
-  } catch (error) {
-    fail('PROMOTION_FAILED', 'Unable to promote staged setup file: ' + messageOf(error));
-  }
-  const after = inspectFinalFile(payload.name);
-  if (after === null || after.dev !== staged.dev || after.ino !== staged.ino || after.sha256 !== staged.sha256) {
-    fail('STALE_PATH', 'Promoted setup file identity did not match its staged postimage.');
-  }
-  return after;
+  fail('UNSAFE_FINAL_LEAF_CAS_UNAVAILABLE', 'Refusing final-file promotion because Node/POSIX cannot conditionally replace the inspected leaf identity.');
 }
 
 function discard(payload) {
   validateName(payload.temporaryName, 'temporary');
-  const staged = inspectFinalFile(payload.temporaryName);
-  if (staged === null) {
-    return false;
+  fail('UNSAFE_FINAL_LEAF_CAS_UNAVAILABLE', 'Refusing pathname-based staged-file deletion because Node/POSIX cannot conditionally unlink the inspected leaf identity.');
+}
+
+function createFile(payload) {
+  validateName(payload.name, 'target');
+  const current = inspectFinalFile(payload.name);
+  assertSameSnapshot(payload.expected, current, 'Target');
+  const contents = Buffer.from(payload.contentsBase64, 'base64');
+  if (contents.length > payload.maxBytes) {
+    fail('FILE_TOO_LARGE', 'Refusing an oversized generated setup file.');
   }
-  assertSameSnapshot(payload.temporary, staged, 'Staged temporary file');
-  fs.unlinkSync(payload.temporaryName);
-  return true;
+  let descriptor;
+  try {
+    try {
+      descriptor = fs.openSync(
+        payload.name,
+        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
+        payload.mode
+      );
+    } catch (error) {
+      if (codeOf(error) === 'EEXIST') {
+        fail('COLLISION', 'A planned setup file appeared before exclusive creation.');
+      }
+      fail('FILE_CREATE_FAILED', 'Unable to exclusively create setup file: ' + messageOf(error));
+    }
+    fs.writeFileSync(descriptor, contents);
+    fs.fsyncSync(descriptor);
+    const created = fs.fstatSync(descriptor, { bigint: true });
+    if (!created.isFile()) {
+      fail('UNSAFE_PATH_KIND', 'Created setup file is not regular.');
+    }
+    const linked = inspectFinalFile(payload.name);
+    if (linked === null || linked.dev !== String(created.dev) || linked.ino !== String(created.ino) || linked.sha256 !== crypto.createHash('sha256').update(contents).digest('hex')) {
+      fail('STALE_PATH', 'Exclusive setup file creation lost its final path before postimage capture.');
+    }
+    return linked;
+  } finally {
+    if (descriptor !== undefined) {
+      fs.closeSync(descriptor);
+    }
+  }
 }
 
 function makeDirectory(payload) {
@@ -374,6 +406,9 @@ function makeDirectory(payload) {
   try {
     fs.mkdirSync(payload.name, { mode: payload.mode });
   } catch (error) {
+    if (codeOf(error) === 'EEXIST') {
+      fail('COLLISION', 'A planned setup directory appeared before exclusive creation.');
+    }
     fail('DIRECTORY_CREATE_FAILED', 'Unable to create setup directory: ' + messageOf(error));
   }
   const created = inspectFinalDirectory(payload.name);
@@ -385,31 +420,12 @@ function makeDirectory(payload) {
 
 function removeFile(payload) {
   validateName(payload.name, 'target');
-  const actual = inspectFinalFile(payload.name);
-  if (actual === null) {
-    return false;
-  }
-  assertSameSnapshot(payload.expected, actual, 'Owned generated file');
-  fs.unlinkSync(payload.name);
-  return true;
+  fail('UNSAFE_FINAL_LEAF_CAS_UNAVAILABLE', 'Refusing pathname-based file deletion because Node/POSIX cannot conditionally unlink the inspected leaf identity.');
 }
 
 function removeDirectory(payload) {
   validateName(payload.name, 'directory');
-  const actual = inspectFinalDirectory(payload.name);
-  if (actual === null) {
-    return false;
-  }
-  assertSameSnapshot(payload.expected, actual, 'Owned generated directory');
-  try {
-    fs.rmdirSync(payload.name);
-  } catch (error) {
-    if (codeOf(error) === 'ENOTEMPTY' || codeOf(error) === 'EEXIST') {
-      return false;
-    }
-    fail('ROLLBACK_FAILED', 'Unable to remove owned setup directory: ' + messageOf(error));
-  }
-  return true;
+  fail('UNSAFE_FINAL_LEAF_CAS_UNAVAILABLE', 'Refusing pathname-based directory deletion because Node/POSIX cannot conditionally remove the inspected leaf identity.');
 }
 
 function run() {
@@ -430,6 +446,7 @@ function run() {
     case 'stage': return { ok: true, snapshot: stage(payload) };
     case 'promote': return { ok: true, snapshot: promote(payload) };
     case 'discard': return { ok: true, removed: discard(payload) };
+    case 'createFile': return { ok: true, snapshot: createFile(payload) };
     case 'mkdir': return { ok: true, snapshot: makeDirectory(payload) };
     case 'removeFile': return { ok: true, removed: removeFile(payload) };
     case 'removeDirectory': return { ok: true, removed: removeDirectory(payload) };
@@ -482,6 +499,45 @@ export function createPerformanceSetupDirectory(input: CreatePerformanceSetupDir
   });
   const snapshot = parseExistingSnapshot(path, response.snapshot, 'directory');
   return Object.freeze({ path, snapshot });
+}
+
+/**
+ * Creates a previously-missing regular file through O_EXCL. Unlike rename
+ * replacement, O_EXCL has an atomic no-clobber contract: a competing final
+ * leaf causes a conflict and is never overwritten.
+ */
+export function createPerformanceSetupFile(input: CreatePerformanceSetupFileInput): PerformanceSetupPromotion {
+  const root = resolve(input.root);
+  const path = assertContained(root, input.path);
+  const expected = normalizeSnapshot(path, input.expected);
+  if (expected.exists) {
+    throw new Error(`Exclusive performance setup creation requires a missing-path snapshot: ${path}`);
+  }
+  const expectedRoot = expectedRootSnapshot(root, input.expectedRoot);
+  const expectedParent = requireExistingDirectory(
+    normalizeSnapshot(dirname(path), input.expectedParent),
+    'Expected parent directory'
+  );
+  const contents = Buffer.from(input.contents, 'utf8');
+  if (contents.byteLength > MAX_SETUP_FILE_BYTES) {
+    throw new Error(`Refusing a generated setup file larger than ${MAX_SETUP_FILE_BYTES} bytes.`);
+  }
+  const response = invokeMutation(root, dirname(path), {
+    action: 'createFile',
+    name: leafName(path),
+    expected: wireSnapshot(expected),
+    expectedRoot: wireExistingDirectory(expectedRoot),
+    expectedParent: wireExistingDirectory(expectedParent),
+    contentsBase64: contents.toString('base64'),
+    maxBytes: MAX_SETUP_FILE_BYTES,
+    mode: input.mode ?? 0o644
+  });
+  const after = parseExistingSnapshot(path, response.snapshot, 'file');
+  const expectedHash = createHash('sha256').update(contents).digest('hex');
+  if (after.sha256 !== expectedHash) {
+    throw new Error(`Exclusive setup file postimage hash mismatch: ${path}`);
+  }
+  return Object.freeze({ path, before: expected, after });
 }
 
 export function stagePerformanceSetupFile(input: StagePerformanceSetupFileInput): PerformanceSetupStage {
