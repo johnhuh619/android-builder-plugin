@@ -2,12 +2,31 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { getAdbCommandEnv, parseAdbDevices, resolveAdbExecutable } from '../src/android/adb.js';
+import { getAdbCommandEnv, gradleSdkEnv, parseAdbDevices, resolveAdbExecutable } from '../src/android/adb.js';
 import {
-  buildDeviceInfoArgs,
   buildLaunchAppArgs,
   buildPackageActionArgs
 } from '../src/tools/handlers.js';
+
+describe('gradle SDK environment', () => {
+  const macSdk = '/Users/tester/Library/Android/sdk';
+
+  it('points Gradle at the default SDK when neither SDK variable is set', () => {
+    expect(gradleSdkEnv({ HOME: '/Users/tester' }, 'darwin', (path) => path === macSdk)).toEqual({
+      ANDROID_HOME: macSdk
+    });
+  });
+
+  it('leaves an explicit SDK variable to Gradle', () => {
+    const exists = () => true;
+    expect(gradleSdkEnv({ HOME: '/Users/tester', ANDROID_HOME: '/opt/sdk' }, 'darwin', exists)).toBeUndefined();
+    expect(gradleSdkEnv({ HOME: '/Users/tester', ANDROID_SDK_ROOT: '/opt/sdk' }, 'darwin', exists)).toBeUndefined();
+  });
+
+  it('adds nothing when no default SDK exists', () => {
+    expect(gradleSdkEnv({ HOME: '/Users/tester' }, 'darwin', () => false)).toBeUndefined();
+  });
+});
 
 describe('adb helpers', () => {
   it('parses adb devices -l output with details and emulator metadata', () => {
@@ -136,10 +155,6 @@ describe('adb helpers', () => {
 });
 
 describe('ADB command argument builders', () => {
-  it('builds device info args without Gradle dependency', () => {
-    expect(buildDeviceInfoArgs('emulator-5554')).toEqual(['-s', 'emulator-5554', 'shell', 'getprop']);
-  });
-
   it('builds explicit package action args', () => {
     expect(buildPackageActionArgs('emulator-5554', 'clear', 'com.example.demo')).toEqual([
       '-s',

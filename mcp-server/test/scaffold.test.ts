@@ -17,7 +17,6 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { inspectPerformanceGradle } from '../src/project/performanceGradle.js';
 import { scaffoldComposeApp, type ScaffoldCommandRunner } from '../src/project/scaffold.js';
 import { scaffoldFileSystem } from '../src/project/scaffoldFs.js';
 
@@ -116,7 +115,6 @@ describe('scaffoldComposeApp', () => {
         agp: '9.0.1',
         kotlin: '2.2.10',
         composeBom: '2026.04.01',
-        media3: '1.10.1',
         compileSdk: '36.1',
         targetSdk: 36,
         minSdk: 23,
@@ -138,7 +136,7 @@ describe('scaffoldComposeApp', () => {
     expect(catalog).toContain('activity-compose = "1.12.4"');
     expect(catalog).toContain('lifecycle = "2.10.0"');
     expect(catalog).toContain('navigation-compose = "2.9.8"');
-    expect(catalog).toContain('media3 = "1.10.1"');
+    expect(catalog).not.toContain('media3');
     expect(catalog).toContain('junit4 = "4.13.2"');
     expect(catalog).toContain('androidx-junit = "1.3.0"');
     expect(catalog).toContain('espresso = "3.7.0"');
@@ -166,8 +164,6 @@ describe('scaffoldComposeApp', () => {
       'libs.androidx.lifecycle.runtime.compose',
       'libs.androidx.lifecycle.viewmodel.compose',
       'libs.androidx.navigation.compose',
-      'libs.androidx.media3.exoplayer',
-      'libs.androidx.media3.ui.compose',
       'libs.junit4',
       'libs.androidx.junit',
       'libs.androidx.espresso.core',
@@ -187,7 +183,7 @@ describe('scaffoldComposeApp', () => {
     expect(activity).toContain('.windowInsetsPadding(');
     expect(activity.match(/WindowInsets\.safeDrawing/g)).toHaveLength(1);
     expect(activity).toContain('testTagsAsResourceId = true');
-    for (const tag of ['title', 'name_input', 'advance_button', 'status', 'media_fixture', 'glass_fallback']) {
+    for (const tag of ['title', 'name_input', 'advance_button', 'status']) {
       expect(activity).toContain(`testTag("${tag}")`);
     }
     expect(activity).toContain('rememberSaveable { mutableStateOf("") }');
@@ -1059,26 +1055,5 @@ describe('scaffoldComposeApp', () => {
     expect(result).toMatchObject({ ok: false, classification: 'SCAFFOLD_DESTINATION_NOT_EMPTY' });
     expect(readFileSync(resolve(input.destination, 'external.txt'), 'utf8')).toBe('external');
     expect(stagingEntries(tempDir, input.destination)).toEqual([]);
-  });
-
-  it('emits the exact Gradle/AGP/JDK fixture tuple accepted by performance setup', async () => {
-    const tempDir = createTempDir();
-    const input = fixtureInput(tempDir);
-
-    const result = await scaffoldComposeApp(input, successfulWrapperRunner());
-
-    expect(result.ok).toBe(true);
-    expect(inspectPerformanceGradle({ cwd: input.destination })).toMatchObject({
-      state: 'accepted',
-      compatibility: {
-        state: 'supported_layout',
-        gradleVersion: '9.1.0',
-        agpVersion: '9.0.1',
-        requiredJdk: 17,
-        macrobenchmarkVersion: '1.5.0-alpha07',
-        baselineProfilePluginVersion: '1.5.0-alpha07',
-        profileInstallerVersion: '1.4.1'
-      }
-    });
   });
 });

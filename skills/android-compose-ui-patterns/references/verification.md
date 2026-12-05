@@ -19,7 +19,7 @@ Record the package, activity, device profile, API level, orientation, locale, th
 9. Verify the behavior transition and compare both Android visual states with their named source evidence. Exercise system back, keyboard/IME, scrolling, reduced motion, rotation/window adaptation, deep links, or playback when the implemented slice includes them.
 10. Refine the implementation and repeat the same fixed-context loop. Keep before/after artifacts from the successful run.
 
-Use `android-debugger-agent` for the durable build, install, launch, screenshot, hierarchy, and interaction evidence. `android-emulator-browser` can provide a browser-visible mirror during visual iteration, but mirror observation does not replace saved artifacts.
+Use `android-debugger-agent` for the durable build, install, launch, screenshot, hierarchy, and interaction evidence.
 
 ## Evidence Gate
 

@@ -36,7 +36,7 @@ Read the references needed for the current concern; do not load optional media g
 
 - Prefer Android-native ripple, typography metrics, navigation affordances, focus behavior, and system back while preserving the product's identity.
 - Use optional Media3 guidance only for prerecorded local or remote playback present in the selected slice.
-- Use `android-debugger-agent` for build/install/launch and durable artifacts. Use `android-emulator-browser` for browser-visible iteration, then capture fresh screenshots and UI hierarchy through debugger tools.
+- Use `android-debugger-agent` for build/install/launch and durable screenshot and UI hierarchy artifacts.
 - Stop on a build, launch, hierarchy, or representative-interaction failure. Report the failing state instead of claiming the screen is verified.
 
 ## Completion Record

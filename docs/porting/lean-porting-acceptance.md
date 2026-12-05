@@ -6,6 +6,8 @@
 
 This acceptance run proves the Lean Porting Core against one real SwiftUI screen. It is a representative vertical-slice proof, not a claim that the complete product has been ported.
 
+> Recorded with plugin 0.1.0. Its runner also called the session-default tools that 0.2.0 removed; with 0.2.0 the same flow passes `cwd`, `deviceId`, and output paths explicitly. The 0.2.0 change was not re-run against this source screen.
+
 ## Scope
 
 | Item | Value |

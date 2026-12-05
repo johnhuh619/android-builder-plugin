@@ -1,0 +1,30 @@
+{
+  "name": "build-android-apps",
+  "version": "0.2.0",
+  "description": "Check the Android toolchain, scaffold or enter Jetpack Compose projects, build and test with Gradle, run apps on an emulator or device, and verify them with logcat, screenshots, UI hierarchy, and input actions.",
+  "author": {
+    "name": "Jaewon Heo"
+  },
+  "license": "MIT",
+  "keywords": [
+    "android",
+    "gradle",
+    "adb",
+    "emulator",
+    "logcat",
+    "jetpack-compose",
+    "ios-to-android",
+    "swiftui",
+    "debugging",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": {
+    "androidbuildmcp": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/mcp-server/dist/index.js"
+      ]
+    }
+  }
+}

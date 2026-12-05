@@ -1,6 +1,6 @@
 # Port Manifest
 
-Create the manifest at `<outputDir>/ports/<portId>/port-manifest.yaml` by default, where `outputDir` is the explicit session output directory. Do not place a manifest in either product repository unless the user asks. Do not create an empty manifest for an Android-only new-project workflow.
+Create the manifest at `<outputDir>/ports/<portId>/port-manifest.yaml` by default, where `outputDir` is the explicit output directory agreed with the user. Do not place a manifest in either product repository unless the user asks. Do not create an empty manifest for an Android-only new-project workflow.
 
 Use this complete lightweight template:
 
@@ -35,7 +35,6 @@ slices:
     platformOwned: []
     implementationFiles: []
     interactions: []
-    liquidGlass: not-present # not-present | required | fallback
     verification:
       build: pending
       launch: pending

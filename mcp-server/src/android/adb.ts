@@ -61,6 +61,23 @@ export function getAdbCommandEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env ? { ...process.env, ...env } : process.env;
 }
 
+/**
+ * Gradle reads the SDK location from local.properties or ANDROID_HOME. When the MCP
+ * server starts without either SDK variable, point Gradle at the same default SDK root
+ * that adb discovery uses so builds work without a hand-written local.properties.
+ */
+export function gradleSdkEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  pathExists: (path: string) => boolean = existsSync
+): NodeJS.ProcessEnv | undefined {
+  if (env.ANDROID_HOME || env.ANDROID_SDK_ROOT) {
+    return undefined;
+  }
+  const sdkRoot = defaultSdkRoots(env, platform).find((root) => pathExists(root));
+  return sdkRoot ? { ANDROID_HOME: sdkRoot } : undefined;
+}
+
 function parseDeviceDetails(detailsText: string, options: { preserveAsReason?: boolean } = {}): Record<string, string> {
   if (options.preserveAsReason) {
     return detailsText ? { reason: detailsText } : {};

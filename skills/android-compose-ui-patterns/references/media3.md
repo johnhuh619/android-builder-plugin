@@ -1,6 +1,6 @@
 # Optional Media3 Playback
 
-Read this reference only when the selected source slice contains prerecorded local or remote audio/video playback. The scaffold locks Media3 1.10.1; follow an existing project's version and dependency conventions when they differ.
+Read this reference only when the selected source slice contains prerecorded local or remote audio/video playback. The scaffold does not add Media3; add it through the project's version catalog and follow an existing project's version and dependency conventions.
 
 ## Contents
 
