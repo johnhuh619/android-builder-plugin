@@ -1,7 +1,7 @@
 {
   "name": "build-android-apps",
-  "version": "0.2.0",
-  "description": "Check the Android toolchain, scaffold or enter Jetpack Compose projects, build and test with Gradle, run apps on an emulator or device, and verify them with logcat, screenshots, UI hierarchy, and input actions.",
+  "version": "0.3.0",
+  "description": "Check the Android toolchain, scaffold or enter Jetpack Compose projects, build and test with Gradle, run apps on an emulator or device, and verify them with logcat, screenshots, screen recordings, UI waits, input actions, and a mirror in the Codex in-app browser.",
   "author": {
     "name": "Jaewon Heo"
   },

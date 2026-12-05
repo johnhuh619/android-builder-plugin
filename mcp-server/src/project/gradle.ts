@@ -299,3 +299,18 @@ export function findApks(root: string, moduleName: string, variant = 'debug'): s
     })
     .sort();
 }
+
+export function gradleTaskForModule(module: string | undefined, task: string): string {
+  const normalizedModule = module?.trim();
+
+  if (!normalizedModule || normalizedModule === ':') {
+    return task;
+  }
+
+  const projectPath = normalizedModule
+    .split(/[:/\\]+/)
+    .filter((part) => part.length > 0)
+    .join(':');
+
+  return projectPath ? `:${projectPath}:${task}` : task;
+}

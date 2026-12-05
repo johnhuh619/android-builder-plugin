@@ -11,6 +11,7 @@ const skillsRoot = resolve(repositoryRoot, 'skills');
 const coreSkills = [
   'android-compose-ui-patterns',
   'android-debugger-agent',
+  'android-emulator-browser',
   'android-project-scaffolding',
   'ios-to-android-port'
 ];
