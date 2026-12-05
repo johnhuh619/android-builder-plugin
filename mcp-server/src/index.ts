@@ -8,6 +8,7 @@ import {
   gradleTaskForModule,
   handleAndroidDoctor,
   handleAssembleDebug,
+  handleBuildInstallLaunch,
   handleCaptureLogcat,
   handleClearAppData,
   handleDetectProject,
@@ -15,28 +16,41 @@ import {
   handleEnsureEmulator,
   handleFindApk,
   handleFindUiElement,
+  handleGetBrowserMirrorStatus,
   handleInstallApk,
   handleLaunchApp,
   handleListAvds,
   handleListDevices,
+  handleLongPress,
   handlePressKey,
+  handleRecordScreen,
   handleRunGradle,
   handleScaffoldComposeApp,
   handleScreenshot,
+  handleStartBrowserMirror,
+  handleStopBrowserMirror,
   handleStopEmulator,
   handleSwipe,
   handleTap,
   handleTapElement,
   handleTypeText,
-  handleUninstallApp
+  handleUninstallApp,
+  handleWaitForUi
 } from './tools/handlers.js';
+
+const selectorSchema = {
+  text: z.string().optional(),
+  resourceId: z.string().optional(),
+  className: z.string().optional(),
+  contentDescription: z.string().optional()
+};
 
 const avdNameSchema = z.string().trim().min(1, 'avdName must not be blank');
 
 export function createServer(): McpServer {
   const server = new McpServer({
     name: 'androidbuildmcp',
-    version: '0.2.0'
+    version: '0.3.0'
   });
 
   server.registerTool(
@@ -109,6 +123,22 @@ export function createServer(): McpServer {
       inputSchema: { cwd: z.string(), module: z.string().optional(), variant: z.string().optional() }
     },
     handleFindApk
+  );
+
+  server.registerTool(
+    'build_install_launch',
+    {
+      description:
+        'Build the debug APK, install it on a device, and launch the app in one call. Fails before touching the device when the module, applicationId, or APK is ambiguous.',
+      inputSchema: {
+        cwd: z.string(),
+        deviceId: z.string(),
+        module: z.string().optional(),
+        packageName: z.string().optional(),
+        activity: z.string().optional()
+      }
+    },
+    handleBuildInstallLaunch
   );
 
   server.registerTool(
@@ -198,12 +228,59 @@ export function createServer(): McpServer {
   );
 
   server.registerTool(
+    'start_browser_mirror',
+    {
+      description:
+        'Start a local browser mirror of a device screen (adb screencap frames with click forwarding). Open the returned url in the Codex in-app browser.',
+      inputSchema: {
+        sessionId: z.string(),
+        deviceId: z.string(),
+        host: z.string().optional(),
+        port: z.number().int().nonnegative().optional(),
+        frameIntervalMs: z.number().int().positive().optional()
+      }
+    },
+    handleStartBrowserMirror
+  );
+
+  server.registerTool(
+    'get_browser_mirror_status',
+    {
+      description: 'Return status for a browser mirror session.',
+      inputSchema: { sessionId: z.string() }
+    },
+    handleGetBrowserMirrorStatus
+  );
+
+  server.registerTool(
+    'stop_browser_mirror',
+    {
+      description: 'Stop a browser mirror session and its local server.',
+      inputSchema: { sessionId: z.string() }
+    },
+    handleStopBrowserMirror
+  );
+
+  server.registerTool(
     'screenshot',
     {
       description: 'Capture a PNG screenshot artifact from a device.',
       inputSchema: { deviceId: z.string(), outputPath: z.string() }
     },
     handleScreenshot
+  );
+
+  server.registerTool(
+    'record_screen',
+    {
+      description: 'Record the device screen to an MP4 artifact for a bounded duration (1-180 seconds, default 10). Blocks until recording ends.',
+      inputSchema: {
+        deviceId: z.string(),
+        outputPath: z.string(),
+        durationSec: z.number().int().min(1).max(180).optional()
+      }
+    },
+    handleRecordScreen
   );
 
   server.registerTool(
@@ -231,6 +308,23 @@ export function createServer(): McpServer {
   );
 
   server.registerTool(
+    'wait_for_ui',
+    {
+      description:
+        'Poll fresh UI hierarchies until an element matching the selector is visible (default) or gone. Optionally saves the final hierarchy to outputPath for tap_element. Each check reads a fresh hierarchy (about 2-4 s), so a timeout can run over by up to one read.',
+      inputSchema: {
+        deviceId: z.string(),
+        ...selectorSchema,
+        state: z.enum(['visible', 'gone']).optional(),
+        timeoutMs: z.number().int().positive().max(120_000).optional(),
+        pollIntervalMs: z.number().int().min(100).optional(),
+        outputPath: z.string().optional()
+      }
+    },
+    handleWaitForUi
+  );
+
+  server.registerTool(
     'tap',
     {
       description: 'Tap raw screen coordinates on a device.',
@@ -253,6 +347,23 @@ export function createServer(): McpServer {
       }
     },
     handleTapElement
+  );
+
+  server.registerTool(
+    'long_press',
+    {
+      description:
+        'Long-press raw coordinates, or the center of an element found in a saved hierarchy (hierarchyPath plus selector).',
+      inputSchema: {
+        deviceId: z.string(),
+        x: z.number().int().optional(),
+        y: z.number().int().optional(),
+        hierarchyPath: z.string().optional(),
+        ...selectorSchema,
+        durationMs: z.number().int().min(100).max(10_000).optional()
+      }
+    },
+    handleLongPress
   );
 
   server.registerTool(

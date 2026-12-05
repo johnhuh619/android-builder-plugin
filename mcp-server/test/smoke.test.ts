@@ -28,13 +28,14 @@ describe('MCP server bootstrap', () => {
     expect(server).toBeDefined();
   });
 
-  it('registers only the lean core MCP tool set', () => {
+  it('registers the core MCP tool set', () => {
     const server = createServer() as unknown as { _registeredTools: Record<string, unknown> };
 
     expect(Object.keys(server._registeredTools).sort()).toEqual(
       [
         'android_doctor',
         'assemble_debug',
+        'build_install_launch',
         'capture_logcat',
         'clear_app_data',
         'detect_project',
@@ -42,24 +43,30 @@ describe('MCP server bootstrap', () => {
         'ensure_emulator',
         'find_apk',
         'find_ui_element',
+        'get_browser_mirror_status',
         'install_apk',
         'launch_app',
         'list_avds',
         'list_devices',
+        'long_press',
         'press_key',
+        'record_screen',
         'run_gradle',
         'run_unit_tests',
         'scaffold_compose_app',
         'screenshot',
+        'start_browser_mirror',
+        'stop_browser_mirror',
         'stop_emulator',
         'swipe',
         'tap',
         'tap_element',
         'type_text',
-        'uninstall_app'
+        'uninstall_app',
+        'wait_for_ui'
       ].sort()
     );
-    expect(Object.keys(server._registeredTools)).toHaveLength(24);
+    expect(Object.keys(server._registeredTools)).toHaveLength(31);
   });
 
   it('enforces explicit nonblank AVD names', () => {
