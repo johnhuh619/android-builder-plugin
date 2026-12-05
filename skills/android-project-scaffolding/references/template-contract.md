@@ -15,7 +15,6 @@ Gradle 9.1.0
 Android Gradle Plugin 9.0.1
 Kotlin 2.2.10
 Compose BOM 2026.04.01
-Media3 1.10.1
 compileSdk 36.1
 targetSdk 36
 minSdk 23

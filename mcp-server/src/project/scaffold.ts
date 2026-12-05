@@ -27,7 +27,6 @@ export interface ScaffoldVersions {
   agp: '9.0.1';
   kotlin: '2.2.10';
   composeBom: '2026.04.01';
-  media3: '1.10.1';
   compileSdk: '36.1';
   targetSdk: 36;
   minSdk: 23;
@@ -44,7 +43,6 @@ export const SCAFFOLD_VERSIONS: ScaffoldVersions = {
   agp: '9.0.1',
   kotlin: '2.2.10',
   composeBom: '2026.04.01',
-  media3: '1.10.1',
   compileSdk: '36.1',
   targetSdk: 36,
   minSdk: 23,
@@ -233,7 +231,6 @@ compose-bom = "2026.04.01"
 activity-compose = "1.12.4"
 lifecycle = "2.10.0"
 navigation-compose = "2.9.8"
-media3 = "1.10.1"
 junit4 = "4.13.2"
 androidx-junit = "1.3.0"
 espresso = "3.7.0"
@@ -248,8 +245,6 @@ androidx-activity-compose = { module = "androidx.activity:activity-compose", ver
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
 androidx-lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 androidx-navigation-compose = { module = "androidx.navigation:navigation-compose", version.ref = "navigation-compose" }
-androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
-androidx-media3-ui-compose = { module = "androidx.media3:media3-ui-compose", version.ref = "media3" }
 junit4 = { module = "junit:junit", version.ref = "junit4" }
 androidx-junit = { module = "androidx.test.ext:junit", version.ref = "androidx-junit" }
 androidx-espresso-core = { module = "androidx.test.espresso:espresso-core", version.ref = "espresso" }
@@ -301,8 +296,6 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.navigation.compose)
-    implementation(libs.androidx.media3.exoplayer)
-    implementation(libs.androidx.media3.ui.compose)
 
     testImplementation(libs.junit4)
 
@@ -324,11 +317,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
@@ -338,14 +328,12 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -389,14 +377,6 @@ fun ${projectName}App() {
                 modifier = Modifier.testTag("advance_button")
             ) { Text("Advance") }
             Text(fixtureStatus(advanced), Modifier.testTag("status"))
-            Surface(Modifier.fillMaxWidth().height(160.dp).testTag("media_fixture")) {
-                Box(contentAlignment = Alignment.Center) { Text("Media fixture") }
-            }
-            Surface(
-                modifier = Modifier.fillMaxWidth().testTag("glass_fallback"),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
-                tonalElevation = 6.dp
-            ) { Text("Glass fallback", Modifier.padding(20.dp)) }
         }
     }
 }

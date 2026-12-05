@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { runCommand, type CommandOptions } from '../shared/command.js';
-import { fail, ok, type Failure, type Success } from '../shared/result.js';
+import { ok, type Failure, type Success } from '../shared/result.js';
 
 export interface AvdInfo {
   name: string;

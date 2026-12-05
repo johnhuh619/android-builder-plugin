@@ -1,6 +1,6 @@
 {
   "name": "androidbuildmcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -10,9 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "dev:mcp": "tsx src/index.ts",
-    "mcp": "node dist/index.js",
-    "performance:fixture": "node scripts/performance-fixture-acceptance.mjs",
-    "performance:live": "node scripts/performance-live-acceptance.mjs"
+    "mcp": "node dist/index.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",

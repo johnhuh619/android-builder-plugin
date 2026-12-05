@@ -1,7 +1,7 @@
 {
   "name": "build-android-apps",
-  "version": "0.1.0+codex.20260714021321",
-  "description": "Scaffold native Jetpack Compose apps, guide evidence-backed iOS-to-Android vertical-slice ports, and run conservative physical-device performance evidence workflows with Macrobenchmark, Baseline Profile, and bounded Perfetto capture.",
+  "version": "0.2.0",
+  "description": "Check the Android toolchain, scaffold or enter Jetpack Compose projects, build and test with Gradle, run apps on an emulator or device, and verify them with logcat, screenshots, UI hierarchy, and input actions.",
   "author": {
     "name": "Jaewon Heo"
   },
@@ -15,20 +15,15 @@
     "jetpack-compose",
     "ios-to-android",
     "swiftui",
-    "liquid-glass",
     "debugging",
-    "mcp",
-    "performance",
-    "macrobenchmark",
-    "baseline-profile",
-    "perfetto"
+    "mcp"
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Build Android Apps",
-    "shortDescription": "Native Compose scaffolding and evidence-backed iOS-to-Android porting",
-    "longDescription": "Use Build Android Apps to create or enter native Compose projects, build and launch them on Android emulators or devices, capture screenshot and UI hierarchy evidence, and port reviewed SwiftUI slices while preserving Android-native platform behavior.",
+    "shortDescription": "Build, run, and inspect native Compose apps",
+    "longDescription": "Use Build Android Apps to create or enter native Compose projects, build and test them with Gradle, launch them on Android emulators or devices, capture logcat, screenshot, and UI hierarchy evidence, and port reviewed SwiftUI slices to Compose.",
     "developerName": "Jaewon Heo",
     "category": "Developer Tools",
     "capabilities": [
@@ -37,7 +32,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Create a native Compose app or port one evidence-backed SwiftUI vertical slice to Android."
+      "Build and run this Android app on an emulator, then capture a screenshot and UI hierarchy."
     ],
     "brandColor": "#3DDC84",
     "composerIcon": "./assets/build-android-apps-small.svg",

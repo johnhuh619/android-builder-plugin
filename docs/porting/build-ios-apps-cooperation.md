@@ -10,7 +10,7 @@ When Build iOS Apps is installed:
 SwiftUI source -> Simulator evidence -> port manifest -> Compose target -> Android evidence
 ```
 
-Build iOS Apps owns Xcode and Simulator operations. It builds and launches the source app, navigates to named states, captures source evidence, and identifies source structure or Liquid Glass usage through its own skills. Build Android Apps consumes those artifacts and state notes without inventing iOS tool calls.
+Build iOS Apps owns Xcode and Simulator operations. It builds and launches the source app, navigates to named states, captures source evidence, and identifies source structure through its own skills. Build Android Apps consumes those artifacts and state notes without inventing iOS tool calls.
 
 ## Supplied-Evidence Path
 
@@ -41,7 +41,6 @@ For each selected vertical slice, hand off:
 - named initial and interacted screenshots;
 - the interaction connecting those states;
 - app-owned layout, color, typography, content, assets, and motion observations;
-- platform-owned iOS behavior that needs an Android-native substitution; and
-- source-confirmed Liquid Glass markers or an explicit user request, when applicable.
+- platform-owned iOS behavior, including materials such as Liquid Glass, that needs an Android-native substitution.
 
-Build Android Apps records the handoff in the lightweight manifest below the session `outputDir`, implements one isolated slice, and returns Android build, launch, screenshot, fresh hierarchy, interaction, second-state, and intentional-difference evidence. Review that evidence before requesting the next slice.
+Build Android Apps records the handoff in the lightweight manifest below the agreed `outputDir`, implements one isolated slice, and returns Android build, launch, screenshot, fresh hierarchy, interaction, second-state, and intentional-difference evidence. Review that evidence before requesting the next slice.

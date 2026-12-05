@@ -1,21 +1,12 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
-import { once } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
-import { createWriteStream, readFileSync, type WriteStream } from 'node:fs';
-import { adb, listDevices, parseAdbDevices, resolveAdbExecutable, type AdbDevice } from '../android/adb.js';
+import { readFileSync } from 'node:fs';
+import { adb, gradleSdkEnv, listDevices, parseAdbDevices } from '../android/adb.js';
 import { listAvds } from '../android/avd.js';
-import { ensureEmulator, getEmulatorStatus, stopEmulator, wipeEmulator } from '../android/emulator.js';
+import { ensureEmulator, stopEmulator } from '../android/emulator.js';
 import { summarizeCrashLogs } from '../android/logcat.js';
 import { centerOf, findUiElement as findParsedUiElement, parseUiHierarchy } from '../android/ui.js';
 import { runAndroidDoctor } from '../environment/androidDoctor.js';
-import { getBrowserMirrorStatus, startBrowserMirror, stopBrowserMirror } from '../mirror/browserMirror.js';
 import { detectProject, findApks, type DetectedProject } from '../project/gradle.js';
 import { scaffoldComposeApp, type ScaffoldComposeAppInput } from '../project/scaffold.js';
-import {
-  createSessionDefaultsStore,
-  validateSessionDefaults,
-  type SessionDefaults
-} from '../session/defaults.js';
 import {
   prepareArtifactFile,
   promoteArtifact,
@@ -27,30 +18,6 @@ import { runCommand } from '../shared/command.js';
 import { fail, ok, type Failure } from '../shared/result.js';
 
 export type JsonTextContent = { content: [{ type: 'text'; text: string }] };
-
-const LOGCAT_START_STABLE_MS = 1_000;
-const LOGCAT_STOP_TIMEOUT_MS = 2_000;
-
-type SpawnLogcatProcess = (
-  file: string,
-  args: string[],
-  options: SpawnOptionsWithoutStdio
-) => ChildProcessWithoutNullStreams;
-
-interface LogcatCloseResult {
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  error?: string;
-}
-
-interface LogcatSession {
-  child: ChildProcessWithoutNullStreams;
-  stream: WriteStream;
-  closed: Promise<LogcatCloseResult>;
-}
-
-const logcatSessions = new Map<string, LogcatSession>();
-const sessionDefaults = createSessionDefaultsStore();
 
 interface ProjectInput {
   cwd: string;
@@ -102,106 +69,6 @@ export function gradleTaskForModule(module: string | undefined, task: string): s
   return projectPath ? `:${projectPath}:${task}` : task;
 }
 
-async function createExclusiveOutputStream(command: string, outputPath: string): Promise<WriteStream | Failure> {
-  const output = prepareArtifactFile(command, outputPath);
-  if (!output.ok) {
-    return output;
-  }
-
-  const stream = createWriteStream(outputPath, { flags: 'wx' });
-
-  try {
-    await once(stream, 'open');
-    return stream;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    stream.destroy();
-    return fail('COMMAND_FAILED', command, null, '', message);
-  }
-}
-
-function createLogcatSession(
-  sessionId: string,
-  child: ChildProcessWithoutNullStreams,
-  stream: WriteStream
-): LogcatSession {
-  let settled = false;
-  let errorMessage: string | undefined;
-
-  const closed = new Promise<LogcatCloseResult>((resolve) => {
-    const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      child.off('error', onError);
-      child.off('close', onClose);
-      logcatSessions.delete(sessionId);
-
-      if (stream.destroyed) {
-        resolve({ exitCode, signal, error: errorMessage });
-        return;
-      }
-
-      stream.end(() => resolve({ exitCode, signal, error: errorMessage }));
-    };
-
-    const onError = (error: Error): void => {
-      errorMessage = error.message;
-      finish(null, null);
-    };
-
-    const onClose = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
-      finish(exitCode, signal);
-    };
-
-    child.once('error', onError);
-    child.once('close', onClose);
-  });
-
-  return { child, stream, closed };
-}
-
-async function waitForLogcatStart(
-  child: ChildProcessWithoutNullStreams,
-  closed: Promise<LogcatCloseResult>
-): Promise<Failure | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let stableTimer: NodeJS.Timeout | undefined;
-
-    const finish = (failure: Failure | null): void => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-      if (stableTimer) {
-        clearTimeout(stableTimer);
-      }
-      child.off('spawn', onSpawn);
-      resolve(failure);
-    };
-
-    const onSpawn = (): void => {
-      stableTimer = setTimeout(() => finish(null), LOGCAT_START_STABLE_MS);
-    };
-
-    child.once('spawn', onSpawn);
-    void closed.then((result) => {
-      const detail = result.error
-        ? result.error
-        : `adb logcat exited before the session became stable with exitCode=${result.exitCode ?? 'null'} signal=${result.signal ?? 'null'}`;
-      finish(fail('COMMAND_FAILED', 'start logcat', result.exitCode, '', detail));
-    });
-  });
-}
-
-async function waitForLogcatClose(session: LogcatSession): Promise<LogcatCloseResult | null> {
-  return await Promise.race([session.closed, delay(LOGCAT_STOP_TIMEOUT_MS).then(() => null)]);
-}
-
 function detectProjectForHandler(cwd: string, command: string): DetectedProject | Failure {
   try {
     return detectProject(cwd);
@@ -222,10 +89,6 @@ function remoteArtifactPath(prefix: string, extension: string): string {
 
 async function removeRemoteArtifact(deviceId: string, remotePath: string): Promise<void> {
   await adb(['-s', deviceId, 'shell', 'rm', '-f', remotePath], { timeoutMs: 15_000 });
-}
-
-export function buildDeviceInfoArgs(deviceId: string): string[] {
-  return ['-s', deviceId, 'shell', 'getprop'];
 }
 
 export function buildPackageActionArgs(deviceId: string, action: 'clear' | 'uninstall', packageName: string): string[] {
@@ -262,10 +125,6 @@ export function buildLogcatCaptureArgs(deviceId: string, lines: number): string[
   return ['-s', deviceId, 'logcat', '-d', '-t', String(boundedLines)];
 }
 
-export function buildLogcatStreamArgs(deviceId: string): string[] {
-  return ['-s', deviceId, 'logcat'];
-}
-
 export async function handleDetectProject(input: ProjectInput): Promise<JsonTextContent> {
   const project = detectProjectForHandler(input.cwd, 'detect project');
 
@@ -274,30 +133,6 @@ export async function handleDetectProject(input: ProjectInput): Promise<JsonText
   }
 
   return jsonText(ok({ project }));
-}
-
-export async function handleListGradleTasks(input: ProjectInput): Promise<JsonTextContent> {
-  const project = detectProjectForHandler(input.cwd, 'list gradle tasks');
-  if (!('gradleRoot' in project)) {
-    return jsonText(project);
-  }
-
-  return jsonText(
-    await runCommand(project.gradleExecutable, ['tasks', '--all'], {
-      cwd: project.gradleRoot,
-      timeoutMs: 120_000,
-      classificationOnFailure: 'GRADLE_BUILD_FAILED'
-    })
-  );
-}
-
-export async function handleGetAppModules(input: ProjectInput): Promise<JsonTextContent> {
-  const project = detectProjectForHandler(input.cwd, 'get app modules');
-  if (!('gradleRoot' in project)) {
-    return jsonText(project);
-  }
-
-  return jsonText(ok({ appModules: project.appModules }));
 }
 
 export async function handleRunGradle(input: ProjectInput & { args: string[] }): Promise<JsonTextContent> {
@@ -309,6 +144,7 @@ export async function handleRunGradle(input: ProjectInput & { args: string[] }):
   return jsonText(
     await runCommand(project.gradleExecutable, input.args, {
       cwd: project.gradleRoot,
+      env: gradleSdkEnv(),
       timeoutMs: 180_000,
       classificationOnFailure: 'GRADLE_BUILD_FAILED'
     })
@@ -334,6 +170,7 @@ export async function handleAssembleDebug(input: ModuleInput): Promise<JsonTextC
   return jsonText(
     await runCommand(project.gradleExecutable, [gradleTaskForModule(module, 'assembleDebug')], {
       cwd: project.gradleRoot,
+      env: gradleSdkEnv(),
       timeoutMs: 240_000,
       classificationOnFailure: 'GRADLE_BUILD_FAILED'
     })
@@ -373,21 +210,6 @@ export async function handleListAvds(): Promise<JsonTextContent> {
   return jsonText(await listAvds());
 }
 
-export function resolveEmulatorStatusAvdName(
-  explicitAvdName: string | undefined,
-  storedDefaults: SessionDefaults | null
-): string | undefined {
-  return explicitAvdName ?? storedDefaults?.avdName;
-}
-
-export function emulatorStatusInput(
-  explicitAvdName: string | undefined,
-  storedDefaults: SessionDefaults | null
-): { avdName?: string } {
-  const avdName = resolveEmulatorStatusAvdName(explicitAvdName, storedDefaults);
-  return avdName === undefined ? {} : { avdName };
-}
-
 export async function handleEnsureEmulator(input: {
   avdName: string;
   headless?: boolean;
@@ -397,66 +219,8 @@ export async function handleEnsureEmulator(input: {
   return jsonText(await ensureEmulator(input));
 }
 
-export async function handleGetEmulatorStatus(input: { avdName?: string }): Promise<JsonTextContent> {
-  return jsonText(await getEmulatorStatus(emulatorStatusInput(input.avdName, sessionDefaults.get())));
-}
-
 export async function handleStopEmulator(input: { avdName: string }): Promise<JsonTextContent> {
   return jsonText(await stopEmulator(input));
-}
-
-export async function handleWipeEmulator(input: {
-  avdName: string;
-  confirmation: string;
-  headless?: boolean;
-  timeoutMs?: number;
-}): Promise<JsonTextContent> {
-  return jsonText(await wipeEmulator(input));
-}
-
-async function listSessionDevices(): Promise<AdbDevice[]> {
-  const result = await listDevices();
-  return result.ok ? parseAdbDevices(result.stdout) : [];
-}
-
-export async function handleSetSessionDefaults(input: Partial<SessionDefaults>): Promise<JsonTextContent> {
-  const result = await validateSessionDefaults(input, {
-    detectProject,
-    listDevices: listSessionDevices,
-    listAvds
-  });
-
-  if (result.ok) {
-    sessionDefaults.replace(result.defaults);
-  }
-
-  return jsonText(result);
-}
-
-export async function handleGetSessionDefaults(): Promise<JsonTextContent> {
-  return jsonText(ok({ defaults: sessionDefaults.get() }));
-}
-
-export async function handleClearSessionDefaults(): Promise<JsonTextContent> {
-  return jsonText(ok({ defaults: sessionDefaults.clear() }));
-}
-
-export async function handleGetDeviceInfo(input: { deviceId: string }): Promise<JsonTextContent> {
-  const result = await adb(buildDeviceInfoArgs(input.deviceId), { timeoutMs: 30_000 });
-
-  if (!result.ok) {
-    return jsonText(result);
-  }
-
-  const properties = Object.fromEntries(
-    result.stdout
-      .split(/\r?\n/)
-      .map((line) => line.match(/^\[([^\]]+)\]: \[(.*)\]$/))
-      .filter((match): match is RegExpMatchArray => Boolean(match))
-      .map((match) => [match[1], match[2]])
-  );
-
-  return jsonText(ok({ deviceId: input.deviceId, properties }));
 }
 
 export async function handleInstallApk(input: { deviceId: string; apkPath: string }): Promise<JsonTextContent> {
@@ -513,122 +277,6 @@ export async function handleCaptureLogcat(input: {
     : result.stdout;
 
   return jsonText(ok({ logcat, summary: summarizeCrashLogs(logcat) }));
-}
-
-interface LogcatStartInput {
-  sessionId: string;
-  deviceId: string;
-  outputPath: string;
-}
-
-export interface LogcatStartTestHooks {
-  beforeOpenStream?: (outputPath: string) => void;
-}
-
-export async function startLogcatSession(
-  input: LogcatStartInput,
-  spawnProcess: SpawnLogcatProcess = spawn,
-  hooks: LogcatStartTestHooks = {}
-): Promise<JsonTextContent> {
-  if (logcatSessions.has(input.sessionId)) {
-    return jsonText(
-      fail('COMMAND_FAILED', 'start logcat', null, '', `Session ${input.sessionId} already exists`, [
-        'Stop the existing session before starting another session with the same id.'
-      ])
-    );
-  }
-
-  hooks.beforeOpenStream?.(input.outputPath);
-
-  const stream = await createExclusiveOutputStream('start logcat', input.outputPath);
-  if ('ok' in stream) {
-    return jsonText(stream);
-  }
-
-  let child: ChildProcessWithoutNullStreams;
-  try {
-    child = spawnProcess(resolveAdbExecutable(), buildLogcatStreamArgs(input.deviceId), {
-      shell: false,
-      windowsHide: true
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    stream.destroy();
-    removeArtifactBestEffort(input.outputPath);
-    return jsonText(fail('COMMAND_FAILED', 'start logcat', null, '', message));
-  }
-
-  const session = createLogcatSession(input.sessionId, child, stream);
-  logcatSessions.set(input.sessionId, session);
-  child.stdout.pipe(stream, { end: false });
-  child.stderr.pipe(stream, { end: false });
-
-  const startFailure = await waitForLogcatStart(child, session.closed);
-  if (startFailure) {
-    await session.closed;
-    removeArtifactBestEffort(input.outputPath);
-    return jsonText(startFailure);
-  }
-
-  return jsonText(ok({ sessionId: input.sessionId, pid: child.pid ?? null, outputPath: input.outputPath }));
-}
-
-export async function handleStartLogcat(input: LogcatStartInput): Promise<JsonTextContent> {
-  return await startLogcatSession(input);
-}
-
-export async function handleStopLogcat(input: { sessionId: string }): Promise<JsonTextContent> {
-  const session = logcatSessions.get(input.sessionId);
-  if (!session) {
-    return jsonText(fail('COMMAND_FAILED', 'stop logcat', null, '', `Session ${input.sessionId} does not exist`));
-  }
-
-  const killIssued = session.child.kill('SIGTERM');
-  if (!killIssued && session.child.exitCode === null && session.child.signalCode === null) {
-    return jsonText(
-      fail('COMMAND_FAILED', 'stop logcat', null, '', `Unable to signal session ${input.sessionId}`, [
-        'Retry stop_logcat with the same session id.',
-        'If the process is still running, stop the adb logcat process manually.'
-      ])
-    );
-  }
-
-  const closeResult = await waitForLogcatClose(session);
-  if (!closeResult) {
-    return jsonText(
-      fail('COMMAND_TIMEOUT', 'stop logcat', null, '', `Session ${input.sessionId} did not stop within ${LOGCAT_STOP_TIMEOUT_MS}ms`, [
-        'Retry stop_logcat with the same session id.',
-        'Inspect the adb process if the session remains active.'
-      ])
-    );
-  }
-
-  return jsonText(
-    ok({
-      sessionId: input.sessionId,
-      stopped: true,
-      exitCode: closeResult.exitCode,
-      signal: closeResult.signal
-    })
-  );
-}
-
-export async function handleStartBrowserMirror(input: {
-  sessionId: string;
-  deviceId: string;
-  host?: string;
-  port?: number;
-  frameIntervalMs?: number;
-}): Promise<JsonTextContent> {
-  return jsonText(await startBrowserMirror(input));
-}
-
-export async function handleGetBrowserMirrorStatus(input: { sessionId: string }): Promise<JsonTextContent> {
-  return jsonText(getBrowserMirrorStatus(input.sessionId));
-}
-
-export async function handleStopBrowserMirror(input: { sessionId: string }): Promise<JsonTextContent> {
-  return jsonText(await stopBrowserMirror(input.sessionId));
 }
 
 export async function handleScreenshot(input: { deviceId: string; outputPath: string }): Promise<JsonTextContent> {

@@ -4,14 +4,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { adb, parseAdbDevices, type AdbDevice } from './adb.js';
 import { listAvds, type AvdInfo } from './avd.js';
-import {
-  acquireExclusiveAvdLease,
-  openConsolePortReporter,
-  resetAvdData,
-  type AvdExclusiveLease,
-  type EmulatorConsoleReporter,
-  type OperationDeadline
-} from './emulatorRuntime.js';
+import { openConsolePortReporter, type EmulatorConsoleReporter } from './emulatorRuntime.js';
 import type { CommandOptions, CommandResult } from '../shared/command.js';
 import { fail, ok, type Failure, type Success } from '../shared/result.js';
 
@@ -37,13 +30,6 @@ export interface StopEmulatorInput {
   avdName: string;
 }
 
-export interface WipeEmulatorInput {
-  avdName: string;
-  confirmation: string;
-  headless?: boolean;
-  timeoutMs?: number;
-}
-
 export interface EmulatorDependencies {
   listAvds(options?: CommandOptions): ReturnType<typeof listAvds>;
   listDevices(options?: CommandOptions): Promise<AdbDevice[] | Failure>;
@@ -54,12 +40,6 @@ export interface EmulatorDependencies {
   sleep(milliseconds: number): Promise<void>;
   pollIntervalMs: number;
   openConsolePortReporter(timeoutMs: number): Promise<Success<{ reporter: EmulatorConsoleReporter }> | Failure>;
-  acquireExclusiveAvdLease(avdPath: string, timeoutMs: number): Promise<Success<{ lease: AvdExclusiveLease }> | Failure>;
-  resetAvdData(
-    avdName: string,
-    lease: AvdExclusiveLease,
-    operation: OperationDeadline
-  ): Promise<Success<{ avdPath: string; removed: string[] }> | Failure>;
 }
 
 interface EmulatorStatusInput {
@@ -237,9 +217,7 @@ function defaultDependencies(): EmulatorDependencies {
     now: () => Date.now(),
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     pollIntervalMs: 1_000,
-    openConsolePortReporter,
-    acquireExclusiveAvdLease,
-    resetAvdData
+    openConsolePortReporter
   };
 }
 
@@ -256,10 +234,6 @@ function blankAvdNameFailure(command: string): Failure {
 
 function deadlineFailure(avdName: string): Failure {
   return fail('EMULATOR_BOOT_FAILED', `ensure emulator ${avdName}`, null, '', `Timed out waiting for ${avdName} to become ready.`);
-}
-
-function wipeDeadlineFailure(avdName: string): Failure {
-  return fail('COMMAND_TIMEOUT', 'wipe emulator', null, '', `Timed out before resetting or launching ${avdName}.`);
 }
 
 type DeadlineFailure = (avdName: string) => Failure;
@@ -793,105 +767,6 @@ export async function stopEmulator(
       }
       await dependencies.sleep(Math.min(dependencies.pollIntervalMs, remainingBeforeSleep));
     }
-  });
-}
-
-export async function wipeEmulator(
-  input: WipeEmulatorInput,
-  dependencies: EmulatorDependencies = defaultDependencies()
-): Promise<Success<EmulatorStatus> | Failure> {
-  const deadline = dependencies.now() + (input.timeoutMs ?? 180_000);
-  if (input.confirmation !== `WIPE:${input.avdName}`) {
-    return fail(
-      'DESTRUCTIVE_CONFIRMATION_REQUIRED',
-      'wipe emulator',
-      null,
-      '',
-      `Confirmation must exactly equal WIPE:${input.avdName}.`
-    );
-  }
-  if (input.avdName.trim().length === 0) {
-    return blankAvdNameFailure('wipe emulator');
-  }
-  return await withAvdMutation(input.avdName, deadline, dependencies.now, () => wipeDeadlineFailure(input.avdName), async () => {
-    const avd = await resolveAvd({ avdName: input.avdName }, dependencies, deadline, wipeDeadlineFailure);
-    if (!avd.ok) {
-      return avd;
-    }
-    if (!avd.avd.path) {
-      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} has no validated data path.`);
-    }
-    const existing = ownedEmulators.get(input.avdName);
-    if (existing && !isChildTerminated(existing.child)) {
-      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} has a plugin-owned process and must be stopped before wiping.`);
-    }
-    if (existing) {
-      deleteOwnershipIfChild(input.avdName, existing.child);
-    }
-
-    const current = await getResolvedEmulatorStatus(avd.avd, dependencies, deadline, undefined, wipeDeadlineFailure);
-    if (!current.ok) {
-      return current;
-    }
-    if (current.state !== 'stopped') {
-      return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} must be stopped before wiping.`);
-    }
-    const leaseOptions = remainingProbeOptions(dependencies, deadline);
-    if (!leaseOptions?.timeoutMs) {
-      return wipeDeadlineFailure(input.avdName);
-    }
-    const acquired = await dependencies.acquireExclusiveAvdLease(avd.avd.path, leaseOptions.timeoutMs);
-    if (!acquired.ok) {
-      if (!remainingProbeOptions(dependencies, deadline)) {
-        return wipeDeadlineFailure(input.avdName);
-      }
-      return acquired;
-    }
-
-    try {
-      if (!remainingProbeOptions(dependencies, deadline)) {
-        return wipeDeadlineFailure(input.avdName);
-      }
-      if (!(await acquired.lease.isHeld())) {
-        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
-      }
-      const lockedStatus = await getResolvedEmulatorStatus(
-        avd.avd,
-        dependencies,
-        deadline,
-        undefined,
-        wipeDeadlineFailure
-      );
-      if (!lockedStatus.ok) {
-        return lockedStatus;
-      }
-      if (lockedStatus.state !== 'stopped') {
-        return fail('COMMAND_FAILED', 'wipe emulator', null, '', `AVD ${input.avdName} became ${lockedStatus.state} before wiping.`);
-      }
-      if (!remainingProbeOptions(dependencies, deadline)) {
-        return wipeDeadlineFailure(input.avdName);
-      }
-      if (!(await acquired.lease.isHeld())) {
-        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost before destructive work began.');
-      }
-      const reset = await dependencies.resetAvdData(input.avdName, acquired.lease, {
-        deadline,
-        now: dependencies.now
-      });
-      if (!reset.ok) {
-        return reset;
-      }
-      if (!(await acquired.lease.isHeld())) {
-        return fail('COMMAND_FAILED', 'wipe emulator', null, '', 'The exclusive AVD lease was lost during data reset.');
-      }
-    } finally {
-      await acquired.lease.release();
-    }
-
-    if (!remainingProbeOptions(dependencies, deadline)) {
-      return wipeDeadlineFailure(input.avdName);
-    }
-    return await startAndWait(input, avd.avd, dependencies, deadline);
   });
 }
 

@@ -3,14 +3,13 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { describe, expect, it, afterEach } from 'vitest';
 import type { AdbDevice } from '../src/android/adb.js';
 import type { AvdInfo } from '../src/android/avd.js';
-import type { AvdExclusiveLease, EmulatorConsoleReporter } from '../src/android/emulatorRuntime.js';
+import type { EmulatorConsoleReporter } from '../src/android/emulatorRuntime.js';
 import {
   ensureEmulator,
   getEmulatorStatus,
   resetEmulatorSessionsForTests,
   resolveEmulatorExecutable,
   stopEmulator,
-  wipeEmulator,
   type EmulatorDependencies
 } from '../src/android/emulator.js';
 import type { CommandOptions, CommandResult } from '../src/shared/command.js';
@@ -64,17 +63,11 @@ function fixture(options: {
   adbCalls: string[][];
   adbOptions: Array<CommandOptions | undefined>;
   listDeviceOptions: Array<CommandOptions | undefined>;
-  wipeLeaseCalls: string[];
-  resetAvdCalls: string[];
-  releasedLeases: number[];
 } {
   const spawned: Array<{ file: string; args: string[]; options: SpawnOptions; child: FakeChild }> = [];
   const adbCalls: string[][] = [];
   const adbOptions: Array<CommandOptions | undefined> = [];
   const listDeviceOptions: Array<CommandOptions | undefined> = [];
-  const wipeLeaseCalls: string[] = [];
-  const resetAvdCalls: string[] = [];
-  const releasedLeases: number[] = [];
   const devices = [...(options.devices ?? [[]])];
   const responses = [...(options.adbResponses ?? [])];
   const times = [...(options.now ?? [0])];
@@ -120,33 +113,12 @@ function fixture(options: {
           close: async () => undefined
         };
         return ok({ reporter });
-      },
-      acquireExclusiveAvdLease: async (avdPath) => {
-        wipeLeaseCalls.push(avdPath);
-        let held = true;
-        const lease: AvdExclusiveLease = {
-          avdPath,
-          isHeld: async () => held,
-          release: async () => {
-            if (!held) return;
-            held = false;
-            releasedLeases.push(1);
-          }
-        };
-        return ok({ lease });
-      },
-      resetAvdData: async (_avdName, lease, _operation) => {
-        resetAvdCalls.push(lease.avdPath);
-        return ok({ avdPath: lease.avdPath, removed: [] });
       }
     },
     spawned,
     adbCalls,
     adbOptions,
-    listDeviceOptions,
-    wipeLeaseCalls,
-    resetAvdCalls,
-    releasedLeases
+    listDeviceOptions
   };
 }
 
@@ -523,31 +495,6 @@ describe('owned emulator lifecycle', () => {
       releaseFirst();
       await Promise.allSettled([first, timedOut, third]);
     }
-  });
-
-  it('serializes ensure against wipe for the same AVD', async () => {
-    const test = fixture();
-    const readyDevice = { id: 'emulator-5554', state: 'device', isEmulator: true, details: {} };
-    test.dependencies.listDevices = async () => (test.spawned.length === 0 ? [] : [readyDevice]);
-    test.dependencies.adb = async (args) => {
-      const operation = args.slice(2).join(' ');
-      if (operation === 'emu avd name') return command('Pixel_API_35\nOK\n');
-      if (operation === 'shell getprop sys.boot_completed') return command('1\n');
-      if (operation === 'shell pm path android') return command('package:/system/framework/framework-res.apk\n');
-      if (operation === 'shell dumpsys window') {
-        return command('mShowingLockscreen=false\nmDreamingLockscreen=false\nmAwake=true\n');
-      }
-      return fail('COMMAND_FAILED', 'adb', 1, '', `unexpected args: ${args.join(' ')}`);
-    };
-
-    const [ensured, wiped] = await Promise.all([
-      ensureEmulator({ avdName: PIXEL.name }, test.dependencies),
-      wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}` }, test.dependencies)
-    ]);
-
-    expect(ensured).toMatchObject({ ok: true, owned: true });
-    expect(wiped).toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
-    expect(test.spawned).toHaveLength(1);
   });
 
   it('kills only the child it spawned when boot readiness times out', async () => {
@@ -1033,12 +980,7 @@ describe('owned emulator lifecycle', () => {
   it.each([
     ['status', (dependencies: EmulatorDependencies) => getEmulatorStatus({ avdName: '   ' }, dependencies)],
     ['ensure', (dependencies: EmulatorDependencies) => ensureEmulator({ avdName: '   ' }, dependencies)],
-    ['stop', (dependencies: EmulatorDependencies) => stopEmulator({ avdName: '   ' }, dependencies)],
-    [
-      'wipe',
-      (dependencies: EmulatorDependencies) =>
-        wipeEmulator({ avdName: '   ', confirmation: 'WIPE:   ' }, dependencies)
-    ]
+    ['stop', (dependencies: EmulatorDependencies) => stopEmulator({ avdName: '   ' }, dependencies)]
   ])('rejects a whitespace-only AVD name at the direct %s boundary', async (_operation, invoke) => {
     const { dependencies, spawned } = fixture();
 
@@ -1048,128 +990,5 @@ describe('owned emulator lifecycle', () => {
       stderrTail: expect.stringContaining('blank')
     });
     expect(spawned).toEqual([]);
-  });
-
-  it('rejects a mismatched wipe confirmation before spawning an emulator', async () => {
-    const { dependencies, spawned } = fixture();
-
-    const result = await wipeEmulator({ avdName: PIXEL.name, confirmation: 'WIPE:other' }, dependencies);
-
-    expect(result).toMatchObject({ ok: false, classification: 'DESTRUCTIVE_CONFIRMATION_REQUIRED' });
-    expect(spawned).toEqual([]);
-  });
-
-  it('requires an AVD to be stopped before wiping it', async () => {
-    const { dependencies, spawned } = fixture({
-      devices: [[{ id: 'emulator-5554', state: 'device', isEmulator: true, details: {} }]],
-      adbResponses: [command('Pixel_API_35\n')]
-    });
-
-    const result = await wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}` }, dependencies);
-
-    expect(result).toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
-    expect(spawned).toEqual([]);
-  });
-
-  it('rechecks stopped state while holding the exclusive AVD lease', async () => {
-    const test = fixture({
-      devices: [[], [{ id: 'emulator-5554', state: 'device', isEmulator: true, details: {} }]],
-      adbResponses: READY_RESPONSES
-    });
-
-    await expect(
-      wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}` }, test.dependencies)
-    ).resolves.toMatchObject({ ok: false, classification: 'COMMAND_FAILED' });
-    expect(test.wipeLeaseCalls).toEqual([PIXEL.path]);
-    expect(test.resetAvdCalls).toEqual([]);
-    expect(test.releasedLeases).toHaveLength(1);
-    expect(test.spawned).toEqual([]);
-  });
-
-  it('does not spawn a wipe after its preflight consumes the readiness deadline', async () => {
-    const test = fixture({ devices: [[]], now: [0, 9, 11] });
-
-    await expect(
-      wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies)
-    ).resolves.toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
-    expect(test.spawned).toEqual([]);
-  });
-
-  it('reports a queued wipe deadline before its mutation body starts', async () => {
-    const test = fixture();
-    const readyDevice = { id: 'emulator-5554', state: 'device', isEmulator: true, details: {} };
-    let releaseFirst: () => void = () => undefined;
-    let markFirstDiscovery: () => void = () => undefined;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    const firstDiscovery = new Promise<void>((resolve) => {
-      markFirstDiscovery = resolve;
-    });
-    let discoveryCalls = 0;
-    test.dependencies.listAvds = async () => {
-      discoveryCalls += 1;
-      if (discoveryCalls === 1) {
-        markFirstDiscovery();
-        await firstGate;
-      }
-      return ok({ avds: [PIXEL] });
-    };
-    test.dependencies.listDevices = async () => test.spawned.length === 0 ? [] : [readyDevice];
-    test.dependencies.adb = async (args) => {
-      const operation = args.slice(2).join(' ');
-      if (operation === 'emu avd name') return command('Pixel_API_35\nOK\n');
-      if (operation === 'shell getprop sys.boot_completed') return command('1\n');
-      if (operation === 'shell pm path android') return command('package:/system/framework/framework-res.apk\n');
-      if (operation === 'shell dumpsys window') {
-        return command('mShowingLockscreen=false\nmDreamingLockscreen=false\nmAwake=true\n');
-      }
-      return fail('COMMAND_FAILED', 'adb', 1, '', `unexpected args: ${args.join(' ')}`);
-    };
-
-    const first = ensureEmulator({ avdName: PIXEL.name, timeoutMs: 1_000 }, test.dependencies);
-    await firstDiscovery;
-    const wiping = wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies);
-
-    try {
-      const result = await Promise.race([
-        wiping,
-        new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 50))
-      ]);
-      expect(result).not.toBe('pending');
-      expect(result).toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
-      expect(discoveryCalls).toBe(1);
-    } finally {
-      releaseFirst();
-      await Promise.allSettled([first, wiping]);
-    }
-  });
-
-  it.each([
-    ['discovery', [0, 10]],
-    ['stopped-state preflight', [0, 1, 10]],
-    ['lease acquisition', [0, 1, 1, 10]]
-  ])('reports a pre-reset wipe deadline during %s', async (_stage, now) => {
-    const test = fixture({ devices: [[]], now });
-
-    await expect(
-      wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, timeoutMs: 10 }, test.dependencies)
-    ).resolves.toMatchObject({ ok: false, classification: 'COMMAND_TIMEOUT', command: 'wipe emulator' });
-    expect(test.spawned).toEqual([]);
-  });
-
-  it('starts a safely reset AVD without delegating destructive cleanup to the emulator launcher', async () => {
-    const test = fixture({
-      devices: [[], [], [{ id: 'emulator-5554', state: 'device', isEmulator: true, details: {} }]],
-      adbResponses: READY_RESPONSES
-    });
-
-    const result = await wipeEmulator({ avdName: PIXEL.name, confirmation: `WIPE:${PIXEL.name}`, headless: true }, test.dependencies);
-
-    expect(result).toMatchObject({ ok: true, owned: true, state: 'ready' });
-    expect(test.wipeLeaseCalls).toEqual([PIXEL.path]);
-    expect(test.resetAvdCalls).toEqual([PIXEL.path]);
-    expect(test.releasedLeases).toHaveLength(1);
-    expect(test.spawned[0]?.args).not.toContain('-wipe-data');
   });
 });
